@@ -6,6 +6,17 @@ Format pencatatan mengacu pada [Keep a Changelog](https://keepachangelog.com/en/
 
 ---
 
+## [1.1.4] - 2026-12-04
+
+### ⚡ Optimasi Loop Renderer V2 (5x Lebih Cepat)
+- Menghilangkan `context.clone()` berulang di setiap iterasi pada `render_foreach` (`Array` dan `Object`) serta `render_for` di `src/renderer.rs`, mengubah kompleksitas cloning konteks dari $O(N^2)$ menjadi $O(N)$ (`1x` clone per loop).
+- Hasil benchmark Criterion `03_loop_50_items`:
+  - `v2_warm_cached`: turun dari `1,071.1 µs` menjadi **`213.18 µs`** (`-80.15%`, **~5.0x lebih cepat**).
+  - `v2_cold_compile_render`: turun dari `1,071.4 µs` menjadi **`211.77 µs`** (`-80.47%`, **~5.1x lebih cepat**).
+  - Seluruh 44 unit test lulus tanpa regresi.
+
+---
+
 ## [1.1.3] - 2026-12-03
 
 ### 🧹 Pembersihan Engine Legacy & Zero Compiler Warnings

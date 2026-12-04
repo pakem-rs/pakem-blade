@@ -619,8 +619,9 @@ fn render_foreach(
     match context.get(coll_expr) {
         Some(Value::Array(items)) if !items.is_empty() => {
             let total = items.len();
+            let mut iter_ctx = context.clone();
+            let loop_depth = depth + 1;
             for (idx, item) in items.iter().enumerate() {
-                let mut iter_ctx = context.clone();
                 iter_ctx.insert_val(item_var, item.clone());
                 if let Some(k) = key_var {
                     iter_ctx.insert_val(k, json!(idx));
@@ -636,16 +637,17 @@ fn render_foreach(
                         "last": idx == total - 1,
                         "even": (idx + 1) % 2 == 0,
                         "odd": (idx + 1) % 2 != 0,
-                        "depth": depth + 1,
+                        "depth": loop_depth,
                     }),
                 );
-                render_nodes(engine, body, &iter_ctx, depth + 1, sections, out)?;
+                render_nodes(engine, body, &iter_ctx, loop_depth, sections, out)?;
             }
         }
         Some(Value::Object(map)) if !map.is_empty() => {
             let total = map.len();
+            let mut iter_ctx = context.clone();
+            let loop_depth = depth + 1;
             for (idx, (k, v)) in map.iter().enumerate() {
-                let mut iter_ctx = context.clone();
                 iter_ctx.insert_val(item_var, v.clone());
                 if let Some(kv) = key_var {
                     iter_ctx.insert_val(kv, json!(k));
@@ -661,10 +663,10 @@ fn render_foreach(
                         "last": idx == total - 1,
                         "even": (idx + 1) % 2 == 0,
                         "odd": (idx + 1) % 2 != 0,
-                        "depth": depth + 1,
+                        "depth": loop_depth,
                     }),
                 );
-                render_nodes(engine, body, &iter_ctx, depth + 1, sections, out)?;
+                render_nodes(engine, body, &iter_ctx, loop_depth, sections, out)?;
             }
         }
         _ => {
@@ -690,10 +692,12 @@ fn render_for(
         if let Some((s_str, e_str)) = right.split_once("..") {
             let start: i64 = s_str.trim().parse().unwrap_or(0);
             let end: i64 = e_str.trim().parse().unwrap_or(0);
-            for i in start..end {
+            if start < end {
                 let mut iter_ctx = context.clone();
-                iter_ctx.insert_val(var, json!(i));
-                render_nodes(engine, body, &iter_ctx, depth + 1, sections, out)?;
+                for i in start..end {
+                    iter_ctx.insert_val(var, json!(i));
+                    render_nodes(engine, body, &iter_ctx, depth + 1, sections, out)?;
+                }
             }
             return Ok(());
         }
@@ -707,10 +711,12 @@ fn render_for(
         let start: i64 = rhs.trim().parse().unwrap_or(0);
         if let Some((_, bound_str)) = parts[1].split_once('<') {
             let end: i64 = bound_str.trim().parse().unwrap_or(0);
-            for i in start..end {
+            if start < end {
                 let mut iter_ctx = context.clone();
-                iter_ctx.insert_val(var, json!(i));
-                render_nodes(engine, body, &iter_ctx, depth + 1, sections, out)?;
+                for i in start..end {
+                    iter_ctx.insert_val(var, json!(i));
+                    render_nodes(engine, body, &iter_ctx, depth + 1, sections, out)?;
+                }
             }
         }
     }

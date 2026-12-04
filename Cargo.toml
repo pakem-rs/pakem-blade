@@ -1,6 +1,6 @@
 [package]
 name = "pakem-blade"
-version = "1.1.3"
+version = "1.1.4"
 edition = "2024"
 description = "Pure, fast, and standalone Pakem Blade template engine for Rust"
 license = "MIT"
