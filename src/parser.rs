@@ -35,6 +35,7 @@ enum StopCondition<'a> {
     Prepend,
     Once,
     ErrorBlock,
+    Fragment,
     Component { name: &'a str },
     Slot,
 }
@@ -198,6 +199,7 @@ impl<'a, 't> Parser<'a, 't> {
             StopCondition::Prepend => name == "endprepend",
             StopCondition::Once => name == "endonce",
             StopCondition::ErrorBlock => name == "enderror",
+            StopCondition::Fragment => name == "endfragment",
             StopCondition::Eof | StopCondition::Component { .. } | StopCondition::Slot => false,
         }
     }
@@ -232,6 +234,7 @@ impl<'a, 't> Parser<'a, 't> {
                 | "endprepend"
                 | "endonce"
                 | "enderror"
+                | "endfragment"
         )
     }
 
@@ -284,6 +287,7 @@ impl<'a, 't> Parser<'a, 't> {
             StopCondition::Prepend => Some("@endprepend"),
             StopCondition::Once => Some("@endonce"),
             StopCondition::ErrorBlock => Some("@enderror"),
+            StopCondition::Fragment => Some("@endfragment"),
             StopCondition::Component { .. } => Some("</x-...>"),
             StopCondition::Slot => Some("</x-slot>"),
         }
@@ -444,6 +448,17 @@ impl<'a, 't> Parser<'a, 't> {
                 let end_span = close.map(|t| t.span).unwrap_or(span);
                 Ok(Node::ErrorBlock {
                     field: Self::strip_outer_quotes(raw_field),
+                    body,
+                    span: Span::new(span.start, end_span.end, span.line, span.col),
+                })
+            }
+            "fragment" => {
+                let raw_name = Self::require_non_empty_args(name, args, span)?;
+                let body = self.parse_until(&StopCondition::Fragment)?;
+                let close = self.advance();
+                let end_span = close.map(|t| t.span).unwrap_or(span);
+                Ok(Node::Fragment {
+                    name: Self::strip_outer_quotes(raw_name),
                     body,
                     span: Span::new(span.start, end_span.end, span.line, span.col),
                 })
@@ -817,6 +832,7 @@ impl<'a, 't> Parser<'a, 't> {
             | Node::StackOp { span, .. }
             | Node::Once { span, .. }
             | Node::ErrorBlock { span, .. }
+            | Node::Fragment { span, .. }
             | Node::InlineDirective { span, .. }
             | Node::Component { span, .. } => *span,
         }

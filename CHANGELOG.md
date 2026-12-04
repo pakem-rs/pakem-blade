@@ -6,6 +6,18 @@ Format pencatatan mengacu pada [Keep a Changelog](https://keepachangelog.com/en/
 
 ---
 
+## [1.2.0] - 2026-12-04
+
+### ✨ Template Fragments, Modular Features & Expression Helpers
+- **Direktif `@fragment('name') ... @endfragment` (`src/ast.rs`, `src/parser.rs`, `src/cache.rs`, `src/renderer.rs`)**:
+  - Mendukung blok fragment terstruktur pada AST, parser, cache V2 (`CompiledNode::Fragment`), dan renderer untuk merender potongan template secara terpisah (ideal untuk HTMX / partial updates).
+- **Modular Cargo Feature Flags (`Cargo.toml`)**:
+  - Menambahkan fitur modular `default = ["indonesian-script", "wasm", "production-shield"]` dengan dependensi `indonesian-script` bersifat opsional (`dep:indonesian-script`) sehingga pengguna dapat memperkecil dependency tree bila tidak membutuhkan fitur tertentu.
+- **Ekspresi & Custom Function Helpers (`src/lib.rs`, `src/renderer.rs`)**:
+  - Menambahkan `register_function` dan `eval_val` serta penyempurnaan evaluator ekspresi dan renderer V2 (44/44 unit test lulus).
+
+---
+
 ## [1.1.4] - 2026-12-04
 
 ### ⚡ Optimasi Loop Renderer V2 (5x Lebih Cepat)

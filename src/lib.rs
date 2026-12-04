@@ -4,6 +4,7 @@ pub mod lexer;
 pub mod parser;
 pub mod renderer;
 
+use std::borrow::Cow;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -19,6 +20,16 @@ pub struct BladeContext {
     data: HashMap<String, Value>,
     stacks: Arc<Mutex<HashMap<String, Vec<String>>>>,
     once_set: Arc<Mutex<HashSet<String>>>,
+}
+
+pub(crate) trait ValueLookup {
+    fn lookup_val(&self, key: &str) -> Option<Cow<'_, Value>>;
+}
+
+impl ValueLookup for BladeContext {
+    fn lookup_val(&self, key: &str) -> Option<Cow<'_, Value>> {
+        self.get(key).map(Cow::Borrowed)
+    }
 }
 
 impl BladeContext {
@@ -103,14 +114,17 @@ impl BladeContext {
             return self.data.get(effective_key);
         }
 
-        let parts: Vec<&str> = effective_key.split('.').filter(|p| !p.is_empty()).collect();
-        if parts.is_empty() {
-            return None;
-        }
-        let mut curr = self.data.get(parts[0])?;
-        for part in &parts[1..] {
+        let Some((first, rest)) = effective_key.split_once('.') else {
+            return self.data.get(effective_key);
+        };
+        let curr = self.data.get(first)?;
+        Self::walk_value_path(curr, rest)
+    }
+
+    pub(crate) fn walk_value_path<'a>(mut curr: &'a Value, rest: &str) -> Option<&'a Value> {
+        for part in rest.split('.').filter(|p| !p.is_empty()) {
             if let Some(obj) = curr.as_object() {
-                curr = obj.get(*part)?;
+                curr = obj.get(part)?;
             } else if let Ok(idx) = part.parse::<usize>() {
                 if let Some(arr) = curr.as_array() {
                     curr = arr.get(idx)?;
@@ -498,9 +512,13 @@ impl BladeContext {
         }
     }
 
+    pub fn eval_val(&self, expr: &str) -> String {
+        self.eval_val_with(self, expr)
+    }
+
     /// Evaluasi nilai ekspresi variabel/literal menjadi String.
     /// Mendukung null coalescing: `$name ?? 'Default'`
-    pub fn eval_val(&self, expr: &str) -> String {
+    pub(crate) fn eval_val_with<L: ValueLookup + ?Sized>(&self, lookup: &L, expr: &str) -> String {
         let expr = expr.trim();
         if expr.is_empty() {
             return String::new();
@@ -523,21 +541,21 @@ impl BladeContext {
             }
             if can_strip && depth == 0 {
                 let inner = expr[1..expr.len() - 1].trim();
-                return self.eval_val(inner);
+                return self.eval_val_with(lookup, inner);
             }
         }
 
         // Operasi biner aritmatika sederhana di luar tanda kurung: expr1 - expr2 atau expr1 + expr2
         if let Some(idx) = Self::find_token_outside_parens(expr, "-") {
-            let left_val = self.eval_val(&expr[..idx]);
-            let right_val = self.eval_val(&expr[idx + 1..]);
+            let left_val = self.eval_val_with(lookup, &expr[..idx]);
+            let right_val = self.eval_val_with(lookup, &expr[idx + 1..]);
             if let (Ok(n1), Ok(n2)) = (left_val.parse::<f64>(), right_val.parse::<f64>()) {
                 return (n1 - n2).to_string();
             }
         }
         if let Some(idx) = Self::find_token_outside_parens(expr, "+") {
-            let left_val = self.eval_val(&expr[..idx]);
-            let right_val = self.eval_val(&expr[idx + 1..]);
+            let left_val = self.eval_val_with(lookup, &expr[..idx]);
+            let right_val = self.eval_val_with(lookup, &expr[idx + 1..]);
             if let (Ok(n1), Ok(n2)) = (left_val.parse::<f64>(), right_val.parse::<f64>()) {
                 return (n1 + n2).to_string();
             }
@@ -547,11 +565,11 @@ impl BladeContext {
         if let Some(idx) = Self::find_token_outside_parens(expr, "??") {
             let left = expr[..idx].trim();
             let right = expr[idx + 2..].trim();
-            let val = self.eval_val(left);
+            let val = self.eval_val_with(lookup, left);
             if !val.is_empty() {
                 return val;
             } else {
-                return self.eval_val(right);
+                return self.eval_val_with(lookup, right);
             }
         }
 
@@ -563,10 +581,10 @@ impl BladeContext {
                     let cond = expr[..q_idx].trim();
                     let true_val = expr[q_idx + 1..colon_idx].trim();
                     let false_val = expr[colon_idx + 1..].trim();
-                    if self.eval_truthy(cond) {
-                        return self.eval_val(true_val);
+                    if self.eval_truthy_with(lookup, cond) {
+                        return self.eval_val_with(lookup, true_val);
                     } else {
-                        return self.eval_val(false_val);
+                        return self.eval_val_with(lookup, false_val);
                     }
                 }
             }
@@ -596,8 +614,8 @@ impl BladeContext {
         if expr.starts_with("count(") && expr.ends_with(')') {
             let inner = expr[6..expr.len() - 1].trim();
             let var = inner.trim_start_matches('$');
-            if let Some(val) = self.get(var) {
-                return match val {
+            if let Some(val) = lookup.lookup_val(var) {
+                return match val.as_ref() {
                     Value::Array(a) => a.len().to_string(),
                     Value::Object(o) => o.len().to_string(),
                     Value::String(s) => if s.is_empty() { "0".to_string() } else { s.len().to_string() },
@@ -611,8 +629,8 @@ impl BladeContext {
         // Method call: $var.count() atau $var->count()
         if let Some(prefix) = expr.strip_suffix(".count()").or_else(|| expr.strip_suffix("->count()")) {
             let var = prefix.trim().trim_start_matches('$');
-            if let Some(val) = self.get(var) {
-                return match val {
+            if let Some(val) = lookup.lookup_val(var) {
+                return match val.as_ref() {
                     Value::Array(a) => a.len().to_string(),
                     Value::Object(o) => o.len().to_string(),
                     Value::String(s) => if s.is_empty() { "0".to_string() } else { s.len().to_string() },
@@ -629,7 +647,7 @@ impl BladeContext {
             let parts: Vec<&str> = inner.splitn(2, ',').collect();
             let field = parts[0].trim().trim_matches('\'').trim_matches('"');
             let default_val = if parts.len() > 1 {
-                self.eval_val(parts[1].trim())
+                self.eval_val_with(lookup, parts[1].trim())
             } else {
                 String::new()
             };
@@ -653,7 +671,7 @@ impl BladeContext {
         // Helper Laravel: asset('path')
         if expr.starts_with("asset(") && expr.ends_with(')') {
             let inner = expr[6..expr.len() - 1].trim();
-            let raw_eval = self.eval_val(inner);
+            let raw_eval = self.eval_val_with(lookup, inner);
             let raw = raw_eval.trim().trim_matches('\'').trim_matches('"');
             if raw.starts_with("http://") || raw.starts_with("https://") || raw.starts_with("//") {
                 return raw.to_string();
@@ -665,7 +683,7 @@ impl BladeContext {
         // Helper Laravel: mix('path')
         if expr.starts_with("mix(") && expr.ends_with(')') {
             let inner = expr[4..expr.len() - 1].trim();
-            let raw_eval = self.eval_val(inner);
+            let raw_eval = self.eval_val_with(lookup, inner);
             let raw = raw_eval.trim().trim_matches('\'').trim_matches('"');
             let clean = raw.trim_start_matches('/');
             return format!("/{}", clean);
@@ -686,12 +704,12 @@ impl BladeContext {
                     let inside = &second[1..second.len() - 1];
                     if let Some(arrow_pos) = inside.find("=>") {
                         let rhs = inside[arrow_pos + 2..].trim();
-                        self.eval_val(rhs)
+                        self.eval_val_with(lookup, rhs)
                     } else {
-                        self.eval_val(inside.trim())
+                        self.eval_val_with(lookup, inside.trim())
                     }
                 } else {
-                    self.eval_val(second)
+                    self.eval_val_with(lookup, second)
                 };
                 let clean_name = route_name.trim_start_matches('/');
                 let clean_param = param_val.trim().trim_matches('\'').trim_matches('"');
@@ -709,7 +727,7 @@ impl BladeContext {
         // Helper Laravel: url('path')
         if expr.starts_with("url(") && expr.ends_with(')') {
             let inner = expr[4..expr.len() - 1].trim();
-            let raw_eval = self.eval_val(inner);
+            let raw_eval = self.eval_val_with(lookup, inner);
             let raw = raw_eval.trim().trim_matches('\'').trim_matches('"');
             if raw.starts_with("http://") || raw.starts_with("https://") {
                 return raw.to_string();
@@ -722,7 +740,7 @@ impl BladeContext {
         if (expr.starts_with("request()->is(") || expr.starts_with("request()->routeIs(") || expr.starts_with("request.is(") || expr.starts_with("request.routeIs(")) && expr.ends_with(')') {
             let open = expr.rfind('(').unwrap();
             let inner = expr[open + 1..expr.len() - 1].trim();
-            let pattern = self.eval_val(inner).trim().trim_matches('\'').trim_matches('"').to_string();
+            let pattern = self.eval_val_with(lookup, inner).trim().trim_matches('\'').trim_matches('"').to_string();
             let curr_path = self.get("request_path")
                 .or_else(|| self.get("current_route"))
                 .or_else(|| self.get("path"))
@@ -761,7 +779,7 @@ impl BladeContext {
                 }
             }
             if let Some(def) = def_arg {
-                return self.eval_val(def);
+                return self.eval_val_with(lookup, def);
             }
             return String::new();
         }
@@ -809,7 +827,7 @@ impl BladeContext {
             let inner = expr[open + 1..expr.len() - 1].trim();
             let parts = Self::split_arguments(inner);
             if !parts.is_empty() {
-                let text = self.eval_val(&parts[0]);
+                let text = self.eval_val_with(lookup, &parts[0]);
                 let limit: usize = parts.get(1).and_then(|p| p.parse().ok()).unwrap_or(100);
                 let end_str = parts.get(2).map(|p| p.trim().trim_matches('\'').trim_matches('"')).unwrap_or("...");
                 let chars: Vec<char> = text.chars().collect();
@@ -824,22 +842,22 @@ impl BladeContext {
         }
         if expr.starts_with("Str::slug(") && expr.ends_with(')') {
             let inner = expr[10..expr.len() - 1].trim();
-            let text = self.eval_val(inner);
+            let text = self.eval_val_with(lookup, inner);
             return BladeEngine::slug(&text);
         }
 
         // String Helpers: strtoupper, strtolower, ucfirst, ucwords, substr, str_replace
         if expr.starts_with("strtoupper(") && expr.ends_with(')') {
             let inner = expr[11..expr.len() - 1].trim();
-            return self.eval_val(inner).to_uppercase();
+            return self.eval_val_with(lookup, inner).to_uppercase();
         }
         if expr.starts_with("strtolower(") && expr.ends_with(')') {
             let inner = expr[11..expr.len() - 1].trim();
-            return self.eval_val(inner).to_lowercase();
+            return self.eval_val_with(lookup, inner).to_lowercase();
         }
         if expr.starts_with("ucfirst(") && expr.ends_with(')') {
             let inner = expr[8..expr.len() - 1].trim();
-            let s = self.eval_val(inner);
+            let s = self.eval_val_with(lookup, inner);
             let mut chars = s.chars();
             return match chars.next() {
                 None => String::new(),
@@ -848,7 +866,7 @@ impl BladeContext {
         }
         if expr.starts_with("ucwords(") && expr.ends_with(')') {
             let inner = expr[8..expr.len() - 1].trim();
-            let s = self.eval_val(inner);
+            let s = self.eval_val_with(lookup, inner);
             return s.split_whitespace()
                 .map(|w| {
                     let mut c = w.chars();
@@ -864,7 +882,7 @@ impl BladeContext {
             let inner = expr[7..expr.len() - 1].trim();
             let parts: Vec<&str> = inner.split(',').map(|p| p.trim()).collect();
             if !parts.is_empty() {
-                let s = self.eval_val(parts[0]);
+                let s = self.eval_val_with(lookup, parts[0]);
                 let start: usize = parts.get(1).and_then(|p| p.parse().ok()).unwrap_or(0);
                 let chars: Vec<char> = s.chars().collect();
                 if start >= chars.len() {
@@ -884,9 +902,9 @@ impl BladeContext {
             let inner = expr[12..expr.len() - 1].trim();
             let parts: Vec<&str> = inner.split(',').map(|p| p.trim()).collect();
             if parts.len() >= 3 {
-                let search = self.eval_val(parts[0]);
-                let replace = self.eval_val(parts[1]);
-                let subject = self.eval_val(parts[2]);
+                let search = self.eval_val_with(lookup, parts[0]);
+                let replace = self.eval_val_with(lookup, parts[1]);
+                let subject = self.eval_val_with(lookup, parts[2]);
                 return subject.replace(&search, &replace);
             }
             return String::new();
@@ -905,9 +923,9 @@ impl BladeContext {
                 let second = second.trim();
                 if second.starts_with("strtotime(") && second.ends_with(')') {
                     let inside = &second[10..second.len() - 1];
-                    self.eval_val(inside.trim())
+                    self.eval_val_with(lookup, inside.trim())
                 } else {
-                    self.eval_val(second)
+                    self.eval_val_with(lookup, second)
                 }
             } else {
                 String::new()
@@ -916,12 +934,12 @@ impl BladeContext {
         }
         if expr.starts_with("tanggalOnly(") && expr.ends_with(')') {
             let inner = expr[12..expr.len() - 1].trim();
-            let raw_date = self.eval_val(inner);
+            let raw_date = self.eval_val_with(lookup, inner);
             return Self::format_tanggal_indo(&raw_date);
         }
         if expr.starts_with("tanggalInggris(") && expr.ends_with(')') {
             let inner = expr[15..expr.len() - 1].trim();
-            let raw_date = self.eval_val(inner);
+            let raw_date = self.eval_val_with(lookup, inner);
             return Self::format_tanggal_eng(&raw_date);
         }
 
@@ -929,13 +947,13 @@ impl BladeContext {
         if (expr.starts_with("uang(") || expr.starts_with("ribuan(")) && expr.ends_with(')') {
             let open = expr.find('(').unwrap();
             let inner = expr[open + 1..expr.len() - 1].trim();
-            let val_str = self.eval_val(inner);
+            let val_str = self.eval_val_with(lookup, inner);
             return Self::format_thousands(&val_str, '.');
         }
         if expr.starts_with("number_format(") && expr.ends_with(')') {
             let inner = expr[14..expr.len() - 1].trim();
             let parts: Vec<&str> = inner.split(',').map(|p| p.trim()).collect();
-            let val_str = self.eval_val(parts[0]);
+            let val_str = self.eval_val_with(lookup, parts[0]);
             let sep = if parts.len() >= 4 {
                 parts[3].trim_matches('\'').trim_matches('"').chars().next().unwrap_or(',')
             } else {
@@ -969,14 +987,14 @@ impl BladeContext {
         if let Some(tokens) = Self::split_concat_tokens(expr) {
             let mut res = String::new();
             for tok in tokens {
-                res.push_str(&self.eval_val(&tok));
+                res.push_str(&self.eval_val_with(lookup, &tok));
             }
             return res;
         }
 
         // Variable lookup
-        if let Some(val) = self.get(expr) {
-            match val {
+        if let Some(val) = lookup.lookup_val(expr) {
+            match val.as_ref() {
                 Value::String(s) => s.clone(),
                 Value::Number(n) => n.to_string(),
                 Value::Bool(b) => b.to_string(),
@@ -988,8 +1006,11 @@ impl BladeContext {
         }
     }
 
-    /// Evaluasi kondisi boolean (truthy) untuk direktif @if, @unless, @checked, dll.
     pub fn eval_truthy(&self, expr: &str) -> bool {
+        self.eval_truthy_with(self, expr)
+    }
+
+    pub(crate) fn eval_truthy_with<L: ValueLookup + ?Sized>(&self, lookup: &L, expr: &str) -> bool {
         let expr = expr.trim();
         if expr.is_empty() {
             return false;
@@ -1012,7 +1033,7 @@ impl BladeContext {
             }
             if can_strip && depth == 0 {
                 let inner = &expr[1..expr.len() - 1];
-                return self.eval_truthy(inner);
+                return self.eval_truthy_with(lookup, inner);
             }
         }
 
@@ -1020,19 +1041,19 @@ impl BladeContext {
         if let Some(idx) = expr.find("||") {
             let left = &expr[..idx];
             let right = &expr[idx + 2..];
-            return self.eval_truthy(left) || self.eval_truthy(right);
+            return self.eval_truthy_with(lookup, left) || self.eval_truthy_with(lookup, right);
         }
 
         // Logical AND: &&
         if let Some(idx) = expr.find("&&") {
             let left = &expr[..idx];
             let right = &expr[idx + 2..];
-            return self.eval_truthy(left) && self.eval_truthy(right);
+            return self.eval_truthy_with(lookup, left) && self.eval_truthy_with(lookup, right);
         }
 
         // Unary NOT: !expr
         if expr.starts_with('!') {
-            return !self.eval_truthy(&expr[1..]);
+            return !self.eval_truthy_with(lookup, &expr[1..]);
         }
 
         // Special helpers:
@@ -1064,20 +1085,20 @@ impl BladeContext {
         // isset($var)
         if expr.starts_with("isset(") && expr.ends_with(')') {
             let var = &expr[6..expr.len() - 1].trim();
-            return self.get(var).is_some() && !self.get(var).unwrap().is_null();
+            return lookup.lookup_val(var).is_some() && !lookup.lookup_val(var).unwrap().is_null();
         }
         // empty($var)
         if expr.starts_with("empty(") && expr.ends_with(')') {
             let var = &expr[6..expr.len() - 1].trim();
-            return !Self::is_truthy(self.get(var));
+            return !Self::is_truthy(lookup.lookup_val(var).as_deref());
         }
         // count($var)
         if expr.starts_with("count(") && expr.ends_with(')') {
-            return self.eval_val(expr).parse::<f64>().map(|n| n > 0.0).unwrap_or(false);
+            return self.eval_val_with(lookup, expr).parse::<f64>().map(|n| n > 0.0).unwrap_or(false);
         }
         // $var.count() / $var->count()
         if expr.ends_with(".count()") || expr.ends_with("->count()") {
-            return self.eval_val(expr).parse::<f64>().map(|n| n > 0.0).unwrap_or(false);
+            return self.eval_val_with(lookup, expr).parse::<f64>().map(|n| n > 0.0).unwrap_or(false);
         }
         // production / production()
         if expr == "production" || expr == "production()" {
@@ -1122,8 +1143,8 @@ impl BladeContext {
                 if *op == ">" && idx > 0 && expr.as_bytes()[idx - 1] == b'-' {
                     continue;
                 }
-                let left = self.eval_val(&expr[..idx]);
-                let right = self.eval_val(&expr[idx + op.len()..]);
+                let left = self.eval_val_with(lookup, &expr[..idx]);
+                let right = self.eval_val_with(lookup, &expr[idx + op.len()..]);
 
                 // Perbandingan numerik jika kedua sisi angka
                 if let (Ok(n1), Ok(n2)) = (left.parse::<f64>(), right.parse::<f64>()) {
@@ -1159,11 +1180,11 @@ impl BladeContext {
             return false;
         }
 
-        if let Some(val) = self.get(expr) {
-            return Self::is_truthy(Some(val));
+        if let Some(val) = lookup.lookup_val(expr) {
+            return Self::is_truthy(Some(val.as_ref()));
         }
 
-        let evaled = self.eval_val(expr);
+        let evaled = self.eval_val_with(lookup, expr);
         if !evaled.is_empty() && evaled != "0" && evaled != "false" {
             return true;
         }
@@ -1173,12 +1194,15 @@ impl BladeContext {
 }
 
 /// Interface runner untuk mengeksekusi plugin pihak ketiga (misal WASM Sandbox / Indonesian Script)
+#[cfg(any(feature = "wasm", feature = "indonesian-script"))]
 pub trait BladePluginRunner: Send + Sync {
+    #[cfg(feature = "wasm")]
     fn call_filter(&self, plugin_name: &str, func_name: &str, arg: &str) -> Result<String, String> {
         let _ = (plugin_name, func_name, arg);
         Err("No plugin runner configured".to_string())
     }
 
+    #[cfg(feature = "indonesian-script")]
     fn eval_is_script(&self, script_path: &str, func_name: &str, args: &[Value]) -> Result<Value, String> {
         let _ = (script_path, func_name, args);
         Err("No script runner configured".to_string())
@@ -1186,16 +1210,23 @@ pub trait BladePluginRunner: Send + Sync {
 }
 
 /// Runner default kosong (No-op)
+#[cfg(any(feature = "wasm", feature = "indonesian-script"))]
 #[derive(Default, Clone)]
 pub struct NoopPluginRunner;
+#[cfg(any(feature = "wasm", feature = "indonesian-script"))]
 impl BladePluginRunner for NoopPluginRunner {}
+
+pub type BladeFunction = Arc<dyn Fn(&[Value]) -> Result<String, String> + Send + Sync>;
 
 /// BladeEngine — Pure Native Laravel Blade Templating Engine for Rust.
 /// Sangat cepat, tanpa alokasi berat, mendukung layout inheritance, loop variables,
-/// conditional directives, integrasi Indonesian Script, serta Filter & Ekstensi WASM Sandbox.
+/// conditional directives, serta filter pipeline.
 pub struct BladeEngine {
     pub templates: HashMap<String, String>,
+    pub functions: HashMap<String, BladeFunction>,
+    #[cfg(any(feature = "wasm", feature = "indonesian-script"))]
     pub plugin_runner: Arc<dyn BladePluginRunner>,
+    #[cfg(feature = "wasm")]
     pub wasm_filters: HashMap<String, (String, String)>,
 }
 
@@ -1248,7 +1279,10 @@ impl BladeEngine {
     pub fn empty() -> Self {
         Self {
             templates: HashMap::new(),
+            functions: HashMap::new(),
+            #[cfg(any(feature = "wasm", feature = "indonesian-script"))]
             plugin_runner: Arc::new(NoopPluginRunner),
+            #[cfg(feature = "wasm")]
             wasm_filters: HashMap::new(),
         }
     }
@@ -1259,13 +1293,23 @@ impl BladeEngine {
         engine
     }
 
+    /// Daftarkan fungsi helper kustom yang dapat dipanggil dari template Blade (misal `route(...)`, `url(...)`).
+    pub fn register_function<F>(&mut self, name: &str, func: F)
+    where
+        F: Fn(&[Value]) -> Result<String, String> + Send + Sync + 'static,
+    {
+        self.functions.insert(name.to_string(), Arc::new(func));
+    }
+
     /// Pasang plugin_runner kustom/global (misal dari PakemPluginManager)
+    #[cfg(any(feature = "wasm", feature = "indonesian-script"))]
     pub fn with_plugin_runner(mut self, runner: Arc<dyn BladePluginRunner>) -> Self {
         self.plugin_runner = runner;
         self
     }
 
     /// Daftarkan alias filter Blade kustom yang mengarah ke plugin WASM tertentu
+    #[cfg(feature = "wasm")]
     pub fn register_wasm_filter(&mut self, alias: &str, plugin_name: &str, func_name: &str) {
         self.wasm_filters.insert(alias.to_string(), (plugin_name.to_string(), func_name.to_string()));
     }
@@ -1381,9 +1425,21 @@ impl BladeEngine {
     }
 
     pub fn eval_expr_with_filters(&self, expr: &str, context: &BladeContext) -> String {
+        self.eval_expr_with_filters_lookup(expr, context, context)
+    }
+
+    pub(crate) fn eval_expr_with_filters_lookup<L: ValueLookup + ?Sized>(
+        &self,
+        expr: &str,
+        context: &BladeContext,
+        lookup: &L,
+    ) -> String {
         let expr = expr.trim();
         if !expr.contains('|') {
-            return context.eval_val(expr);
+            if let Some(res) = self.try_call_custom_function(expr, context, lookup) {
+                return res;
+            }
+            return context.eval_val_with(lookup, expr);
         }
 
         // Simpan operator '||' jika ada agar tidak terpotong pipa filter
@@ -1391,7 +1447,11 @@ impl BladeEngine {
         let parts: Vec<&str> = safe_expr.split('|').collect();
 
         let base_raw = parts[0].replace("__LOGICAL_OR__", "||");
-        let mut current_val = context.eval_val(&base_raw);
+        let mut current_val = if let Some(res) = self.try_call_custom_function(base_raw.trim(), context, lookup) {
+            res
+        } else {
+            context.eval_val_with(lookup, &base_raw)
+        };
 
         for segment in &parts[1..] {
             let seg = segment.trim();
@@ -1421,6 +1481,42 @@ impl BladeEngine {
         }
 
         current_val
+    }
+
+    fn try_call_custom_function<L: ValueLookup + ?Sized>(
+        &self,
+        expr: &str,
+        context: &BladeContext,
+        lookup: &L,
+    ) -> Option<String> {
+        if self.functions.is_empty() || !expr.ends_with(')') {
+            return None;
+        }
+        let open = expr.find('(')?;
+        let name = expr[..open].trim();
+        let func = self.functions.get(name)?;
+        let inner = expr[open + 1..expr.len() - 1].trim();
+        let mut args = Vec::new();
+        if !inner.is_empty() {
+            for raw_arg in BladeContext::split_arguments(inner) {
+                let a = raw_arg.trim();
+                if let Some(val) = lookup.lookup_val(a) {
+                    args.push(val.into_owned());
+                } else {
+                    let s = context.eval_val_with(lookup, a);
+                    if let Ok(n) = s.parse::<i64>() {
+                        args.push(Value::Number(n.into()));
+                    } else if s == "true" {
+                        args.push(Value::Bool(true));
+                    } else if s == "false" {
+                        args.push(Value::Bool(false));
+                    } else {
+                        args.push(Value::String(s));
+                    }
+                }
+            }
+        }
+        func(&args).ok()
     }
 
     /// Terapkan filter pada nilai string (Native Rust Filters + WASM Sandbox Fallback)
@@ -1484,6 +1580,7 @@ impl BladeEngine {
             }
 
             // WASM Sandbox Fallback: Delegasikan ke WebAssembly Plugin
+            #[cfg(feature = "wasm")]
             custom_filter => {
                 // 1. Cek pemetaan alias filter terdaftar
                 if let Some((plugin_name, func_name)) = self.wasm_filters.get(custom_filter) {
@@ -1503,6 +1600,8 @@ impl BladeEngine {
                 // Jika filter tidak ditemukan, kembalikan teks asli dengan aman tanpa panic
                 input.to_string()
             }
+            #[cfg(not(feature = "wasm"))]
+            _ => input.to_string(),
         }
     }
 
@@ -1553,6 +1652,7 @@ impl BladeEngine {
 
 
     /// Normalisasi sintaks kondisional Laravel menjadi format `@if` standar
+    #[cfg(feature = "production-shield")]
     pub fn production_shield_html() -> &'static str {
         r#"<style id="_pakem_shield_css">
 html,body{-webkit-user-select:none!important;-moz-user-select:none!important;-ms-user-select:none!important;user-select:none!important;-webkit-touch-callout:none!important}
@@ -1849,6 +1949,7 @@ mod tests {
         assert!(html.contains("<p>Potong: Ini adalah...</p>"));
     }
 
+    #[cfg(feature = "wasm")]
     #[test]
     fn test_blade_wasm_filter_pipeline() {
         struct TestPluginRunner;
@@ -1884,6 +1985,7 @@ mod tests {
         assert!(html.contains("<p>Komentar: teks rahasia ****</p>"));
     }
 
+    #[cfg(feature = "wasm")]
     #[test]
     fn test_blade_wasm_directive() {
         struct TestPluginRunner;
@@ -1906,6 +2008,7 @@ mod tests {
         assert!(html.contains("<div>Hasil: CANTING HYBRID</div>"));
     }
 
+    #[cfg(feature = "indonesian-script")]
     #[test]
     fn test_blade_eval_is_directive() {
         struct TestPluginRunner;
@@ -2196,6 +2299,7 @@ mod tests {
         assert!(html.contains("src=\"/js/vendor.js\""));
     }
 
+    #[cfg(feature = "production-shield")]
     #[test]
     fn test_blade_production_shield_and_minify() {
         let engine = BladeEngine::empty();

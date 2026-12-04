@@ -96,6 +96,11 @@ pub enum CompiledNode {
         field: String,
         body: Vec<CompiledNode>,
     },
+    Fragment {
+        name: String,
+        body: Vec<CompiledNode>,
+        span: Span,
+    },
     InlineDirective {
         name: String,
         args: Option<String>,
@@ -241,6 +246,11 @@ fn convert_slice(nodes: &[Node<'_>], deps: &mut HashSet<String>) -> Vec<Compiled
             Node::ErrorBlock { field, body, .. } => out.push(CompiledNode::ErrorBlock {
                 field: (*field).to_string(),
                 body: convert_slice(body, deps),
+            }),
+            Node::Fragment { name, body, span } => out.push(CompiledNode::Fragment {
+                name: (*name).to_string(),
+                body: convert_slice(body, deps),
+                span: *span,
             }),
             Node::InlineDirective { name, args, span } => {
                 collect_inline_dep(name, *args, deps);

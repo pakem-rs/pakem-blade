@@ -85,6 +85,13 @@ pub enum Node<'a> {
         span: Span,
     },
 
+    /// `@fragment('name') ... @endfragment`.
+    Fragment {
+        name: &'a str,
+        body: Vec<Node<'a>>,
+        span: Span,
+    },
+
     /// Direktif inline tanpa blok penutup (`@extends`, `@yield`, `@include*`, `@csrf`, `@wasm`, `@eval_is`, `@is`, custom directives, dll.).
     InlineDirective {
         name: &'a str,

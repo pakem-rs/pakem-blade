@@ -8,12 +8,197 @@ use crate::ast::{ConditionalKind, Node, StackOpKind, TemplateAst};
 use crate::cache::{CompiledNode, CompiledTemplate, TemplateCache, hash_source};
 use crate::lexer::{BladeError, BladeErrorKind, Span};
 use crate::parser::parse;
-use crate::{BladeContext, BladeEngine, GLOBAL_DIRECTIVES};
+use crate::{BladeContext, BladeEngine, GLOBAL_DIRECTIVES, ValueLookup};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Write as _;
+#[cfg(feature = "indonesian-script")]
 use std::fs;
 
 const MAX_RENDER_DEPTH: usize = 25;
+
+/// Resolver template kustom untuk memuat view dari sumber eksternal (misal `ViewFinder` / embedded views).
+pub trait TemplateResolver {
+    fn resolve(&self, name: &str) -> Option<Cow<'_, str>>;
+}
+
+struct EngineResolver<'a>(&'a BladeEngine);
+
+impl<'a> TemplateResolver for EngineResolver<'a> {
+    fn resolve(&self, name: &str) -> Option<Cow<'_, str>> {
+        lookup_template(self.0, name).map(Cow::Borrowed)
+    }
+}
+
+/// Opsi rendering untuk mengontrol HTML escaping (misal plain-text email) dan fragment rendering.
+#[derive(Debug, Clone, Copy)]
+pub struct RenderOptions<'a> {
+    pub escape_html: bool,
+    pub fragment: Option<&'a str>,
+}
+
+impl Default for RenderOptions<'_> {
+    fn default() -> Self {
+        Self {
+            escape_html: true,
+            fragment: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LoopMeta {
+    index: usize,
+    count: usize,
+    depth: usize,
+}
+
+enum ScopeValue<'a> {
+    Borrowed(&'a Value),
+    Index(usize),
+    Key(&'a str),
+    Owned(Value),
+}
+
+struct RenderScope<'a> {
+    base: &'a BladeContext,
+    locals: Vec<(&'a str, ScopeValue<'a>)>,
+    loop_stack: Vec<LoopMeta>,
+}
+
+impl<'a> RenderScope<'a> {
+    fn new(base: &'a BladeContext) -> Self {
+        Self {
+            base,
+            locals: Vec::new(),
+            loop_stack: Vec::new(),
+        }
+    }
+
+    fn resolve_loop_prop(&self, prop: &str) -> Option<Value> {
+        let meta = self.loop_stack.last()?;
+        let iter = meta.index + 1;
+        match prop {
+            "index" => Some(json!(meta.index)),
+            "iteration" => Some(json!(iter)),
+            "remaining" => Some(json!(meta.count.saturating_sub(iter))),
+            "count" => Some(json!(meta.count)),
+            "first" => Some(Value::Bool(meta.index == 0)),
+            "last" => Some(Value::Bool(meta.index + 1 == meta.count)),
+            "even" => Some(Value::Bool(iter % 2 == 0)),
+            "odd" => Some(Value::Bool(iter % 2 != 0)),
+            "depth" => Some(json!(meta.depth)),
+            _ => None,
+        }
+    }
+
+    fn write_loop_prop(&self, prop: &str, out: &mut String) -> bool {
+        let Some(meta) = self.loop_stack.last() else {
+            return false;
+        };
+        let iter = meta.index + 1;
+        match prop {
+            "index" => {
+                let _ = write!(out, "{}", meta.index);
+                true
+            }
+            "iteration" => {
+                let _ = write!(out, "{iter}");
+                true
+            }
+            "remaining" => {
+                let _ = write!(out, "{}", meta.count.saturating_sub(iter));
+                true
+            }
+            "count" => {
+                let _ = write!(out, "{}", meta.count);
+                true
+            }
+            "first" => {
+                out.push_str(if meta.index == 0 { "true" } else { "false" });
+                true
+            }
+            "last" => {
+                out.push_str(if meta.index + 1 == meta.count { "true" } else { "false" });
+                true
+            }
+            "even" => {
+                out.push_str(if iter % 2 == 0 { "true" } else { "false" });
+                true
+            }
+            "odd" => {
+                out.push_str(if iter % 2 != 0 { "true" } else { "false" });
+                true
+            }
+            "depth" => {
+                let _ = write!(out, "{}", meta.depth);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn lookup_borrowed(&self, key: &str) -> Option<&Value> {
+        let clean = key.trim().trim_start_matches('$');
+        if self.locals.is_empty() {
+            return self.base.get(clean);
+        }
+        let (first, rest) = match clean.split_once('.') {
+            Some((f, r)) => (f, Some(r)),
+            None => (clean, None),
+        };
+        for (name, val) in self.locals.iter().rev() {
+            if *name == first {
+                if let ScopeValue::Borrowed(v) = val {
+                    return match rest {
+                        Some(r) => BladeContext::walk_value_path(v, r),
+                        None => Some(v),
+                    };
+                }
+                return None;
+            }
+        }
+        self.base.get(clean)
+    }
+}
+
+impl ValueLookup for RenderScope<'_> {
+    fn lookup_val(&self, key: &str) -> Option<Cow<'_, Value>> {
+        let clean = key.trim().trim_start_matches('$');
+        if let Some(prop) = clean.strip_prefix("loop.") {
+            if let Some(v) = self.resolve_loop_prop(prop) {
+                return Some(Cow::Owned(v));
+            }
+        }
+        if !self.locals.is_empty() {
+            let (first, rest) = match clean.split_once('.') {
+                Some((f, r)) => (f, Some(r)),
+                None => (clean, None),
+            };
+            for (name, val) in self.locals.iter().rev() {
+                if *name == first {
+                    return match val {
+                        ScopeValue::Borrowed(v) => match rest {
+                            Some(r) => BladeContext::walk_value_path(v, r).map(Cow::Borrowed),
+                            None => Some(Cow::Borrowed(v)),
+                        },
+                        ScopeValue::Index(i) if rest.is_none() => Some(Cow::Owned(json!(*i))),
+                        ScopeValue::Key(k) if rest.is_none() => {
+                            Some(Cow::Owned(Value::String((*k).to_string())))
+                        }
+                        ScopeValue::Owned(v) => match rest {
+                            Some(r) => BladeContext::walk_value_path(v, r).map(Cow::Borrowed),
+                            None => Some(Cow::Borrowed(v)),
+                        },
+                        _ => None,
+                    };
+                }
+            }
+        }
+        self.base.get(clean).map(Cow::Borrowed)
+    }
+}
 
 /// HTML escaping fast-path: langsung tulis `&str` tanpa alokasi jika tidak ada karakter spesial.
 pub fn push_html_escaped(out: &mut String, input: &str) {
@@ -65,7 +250,19 @@ pub fn render_source_v2(
     content: &str,
     context: &BladeContext,
 ) -> Result<String, BladeError> {
-    render_source_with_depth(engine, content, context, 0, None)
+    render_source_with_options(engine, content, context, &EngineResolver(engine), RenderOptions::default())
+}
+
+/// Render source template string dengan resolver kustom dan [`RenderOptions`].
+pub fn render_source_with_options<R: TemplateResolver + ?Sized>(
+    engine: &BladeEngine,
+    content: &str,
+    context: &BladeContext,
+    resolver: &R,
+    options: RenderOptions<'_>,
+) -> Result<String, BladeError> {
+    let mut scope = RenderScope::new(context);
+    render_source_with_depth(engine, content, &mut scope, 0, None, resolver, options)
 }
 
 /// Render template bernama menggunakan [`TemplateCache`] tanpa lex/parse ulang pada cache hit.
@@ -75,7 +272,26 @@ pub fn render_cached_v2(
     cache: &TemplateCache,
     context: &BladeContext,
 ) -> Result<String, BladeError> {
-    let raw = lookup_template(engine, template_name).ok_or_else(|| {
+    render_cached_with_options(
+        engine,
+        template_name,
+        cache,
+        context,
+        &EngineResolver(engine),
+        RenderOptions::default(),
+    )
+}
+
+/// Render template bernama menggunakan [`TemplateCache`], resolver kustom, dan [`RenderOptions`].
+pub fn render_cached_with_options<R: TemplateResolver + ?Sized>(
+    engine: &BladeEngine,
+    template_name: &str,
+    cache: &TemplateCache,
+    context: &BladeContext,
+    resolver: &R,
+    options: RenderOptions<'_>,
+) -> Result<String, BladeError> {
+    let raw = resolver.resolve(template_name).ok_or_else(|| {
         BladeError::new(
             BladeErrorKind::TemplateNotFound,
             Span::new(0, 0, 1, 1),
@@ -84,7 +300,7 @@ pub fn render_cached_v2(
         .with_template(template_name)
     })?;
 
-    let (compiled, _lookup) = cache.get_or_compile(template_name, raw, 0, |dep| {
+    let (compiled, _lookup) = cache.get_or_compile(template_name, &raw, 0, |dep| {
         if let Some(comp_name) = dep.strip_prefix("component:") {
             let clean = comp_name.replace('.', "/");
             let cands = [
@@ -96,19 +312,36 @@ pub fn render_cached_v2(
             ];
             return cands
                 .iter()
-                .find_map(|c| engine.templates.get(c))
-                .map(|s| hash_source(s));
+                .find_map(|c| resolver.resolve(c))
+                .map(|s| hash_source(&s));
         }
-        lookup_template(engine, dep).map(hash_source)
+        resolver.resolve(dep).map(|s| hash_source(&s))
     })?;
 
     let ast = compiled_to_ast(&compiled);
+    let mut scope = RenderScope::new(context);
     if let Some((layout_name, layout_span)) = find_extends(&ast) {
         validate_safe_template_path(layout_name, layout_span)?;
         let mut child_sections = HashMap::new();
-        collect_sections_and_stacks(engine, &ast, context, 0, &mut child_sections)?;
-        if let Some(parent) = lookup_template(engine, layout_name) {
-            return render_source_with_depth(engine, parent, context, 1, Some(&child_sections));
+        collect_sections_and_stacks(engine, &ast, &mut scope, 0, &mut child_sections, resolver, options)?;
+        if options.fragment.is_some() {
+            // Fragment rendering: cari fragment di child template langsung jika ada
+            let mut out = String::with_capacity(raw.len());
+            render_nodes(engine, &ast.nodes, &mut scope, 0, Some(&child_sections), resolver, options, &mut out)?;
+            if !out.is_empty() {
+                return Ok(out);
+            }
+        }
+        if let Some(parent) = resolver.resolve(layout_name) {
+            return render_source_with_depth(
+                engine,
+                &parent,
+                &mut scope,
+                1,
+                Some(&child_sections),
+                resolver,
+                options,
+            );
         }
         return Err(BladeError::new(
             BladeErrorKind::TemplateNotFound,
@@ -118,7 +351,7 @@ pub fn render_cached_v2(
     }
 
     let mut out = String::with_capacity(raw.len());
-    render_nodes(engine, &ast.nodes, context, 0, None, &mut out)?;
+    render_nodes(engine, &ast.nodes, &mut scope, 0, None, resolver, options, &mut out)?;
     Ok(out)
 }
 
@@ -218,6 +451,11 @@ fn compiled_node_to_ast<'a>(node: &'a CompiledNode) -> Node<'a> {
             body: compiled_slice_to_ast(body),
             span: empty_span,
         },
+        CompiledNode::Fragment { name, body, span } => Node::Fragment {
+            name: name.as_str(),
+            body: compiled_slice_to_ast(body),
+            span: *span,
+        },
         CompiledNode::InlineDirective { name, args, span } => Node::InlineDirective {
             name: name.as_str(),
             args: args.as_deref(),
@@ -262,7 +500,16 @@ pub fn render_named_v2(
         )
         .with_template(template_name)
     })?;
-    render_source_with_depth(engine, raw, context, 0, None)
+    let mut scope = RenderScope::new(context);
+    render_source_with_depth(
+        engine,
+        raw,
+        &mut scope,
+        0,
+        None,
+        &EngineResolver(engine),
+        RenderOptions::default(),
+    )
 }
 
 fn lookup_template<'a>(engine: &'a BladeEngine, template_name: &str) -> Option<&'a str> {
@@ -285,12 +532,14 @@ fn lookup_template<'a>(engine: &'a BladeEngine, template_name: &str) -> Option<&
         .map(String::as_str)
 }
 
-fn render_source_with_depth(
+fn render_source_with_depth<R: TemplateResolver + ?Sized>(
     engine: &BladeEngine,
     content: &str,
-    context: &BladeContext,
+    scope: &mut RenderScope<'_>,
     depth: usize,
     sections: Option<&HashMap<String, String>>,
+    resolver: &R,
+    options: RenderOptions<'_>,
 ) -> Result<String, BladeError> {
     if depth > MAX_RENDER_DEPTH {
         return Err(BladeError::new(
@@ -306,14 +555,32 @@ fn render_source_with_depth(
     if let Some((layout_name, layout_span)) = find_extends(&ast) {
         validate_safe_template_path(layout_name, layout_span)?;
         let mut child_sections = HashMap::new();
-        collect_sections_and_stacks(engine, &ast, context, depth, &mut child_sections)?;
-        if let Some(parent) = lookup_template(engine, layout_name) {
+        collect_sections_and_stacks(engine, &ast, scope, depth, &mut child_sections, resolver, options)?;
+        if options.fragment.is_some() {
+            let mut out = String::with_capacity(content.len());
+            render_nodes(
+                engine,
+                &ast.nodes,
+                scope,
+                depth,
+                Some(&child_sections),
+                resolver,
+                options,
+                &mut out,
+            )?;
+            if !out.is_empty() {
+                return Ok(out);
+            }
+        }
+        if let Some(parent) = resolver.resolve(layout_name) {
             return render_source_with_depth(
                 engine,
-                parent,
-                context,
+                &parent,
+                scope,
                 depth + 1,
                 Some(&child_sections),
+                resolver,
+                options,
             );
         }
         return Err(BladeError::new(
@@ -324,7 +591,7 @@ fn render_source_with_depth(
     }
 
     let mut out = String::with_capacity(content.len());
-    render_nodes(engine, &ast.nodes, context, depth, sections, &mut out)?;
+    render_nodes(engine, &ast.nodes, scope, depth, sections, resolver, options, &mut out)?;
     Ok(out)
 }
 
@@ -342,13 +609,19 @@ fn find_extends<'a>(ast: &TemplateAst<'a>) -> Option<(&'a str, Span)> {
     None
 }
 
-fn collect_sections_and_stacks(
+fn collect_sections_and_stacks<R: TemplateResolver + ?Sized>(
     engine: &BladeEngine,
     ast: &TemplateAst<'_>,
-    context: &BladeContext,
+    scope: &mut RenderScope<'_>,
     depth: usize,
     sections: &mut HashMap<String, String>,
+    resolver: &R,
+    options: RenderOptions<'_>,
 ) -> Result<(), BladeError> {
+    let sec_opts = RenderOptions {
+        escape_html: options.escape_html,
+        fragment: None,
+    };
     for node in &ast.nodes {
         match node {
             Node::Section {
@@ -361,7 +634,7 @@ fn collect_sections_and_stacks(
                     sections.insert((*name).to_string(), (*val).to_string());
                 } else {
                     let mut buf = String::new();
-                    render_nodes(engine, body, context, depth + 1, Some(sections), &mut buf)?;
+                    render_nodes(engine, body, scope, depth + 1, Some(sections), resolver, sec_opts, &mut buf)?;
                     sections.insert((*name).to_string(), buf);
                 }
             }
@@ -369,10 +642,10 @@ fn collect_sections_and_stacks(
                 kind, name, body, ..
             } => {
                 let mut buf = String::new();
-                render_nodes(engine, body, context, depth + 1, Some(sections), &mut buf)?;
+                render_nodes(engine, body, scope, depth + 1, Some(sections), resolver, sec_opts, &mut buf)?;
                 match kind {
-                    StackOpKind::Push => context.push_to_stack(name, buf),
-                    StackOpKind::Prepend => context.prepend_to_stack(name, buf),
+                    StackOpKind::Push => scope.base.push_to_stack(name, buf),
+                    StackOpKind::Prepend => scope.base.prepend_to_stack(name, buf),
                 }
             }
             _ => {}
@@ -381,12 +654,79 @@ fn collect_sections_and_stacks(
     Ok(())
 }
 
-fn render_nodes(
+fn render_echo(
+    engine: &BladeEngine,
+    expr: &str,
+    escaped: bool,
+    scope: &RenderScope<'_>,
+    options: RenderOptions<'_>,
+    out: &mut String,
+) {
+    let trimmed = expr.trim();
+    let do_escape = escaped && options.escape_html;
+    // Fast-path untuk variable lookup sederhana (tanpa filter, operator, atau pemanggilan fungsi)
+    if !trimmed.is_empty()
+        && !trimmed.contains('|')
+        && !trimmed.contains('?')
+        && !trimmed.contains('(')
+        && !trimmed.contains('+')
+        && !trimmed.contains('-')
+        && !trimmed.contains('\'')
+        && !trimmed.contains('"')
+        && !trimmed.contains(" . ")
+    {
+        let clean = trimmed.trim_start_matches('$');
+        if let Some(prop) = clean.strip_prefix("loop.") {
+            if scope.write_loop_prop(prop, out) {
+                return;
+            }
+        }
+        if let Some(val) = scope.lookup_val(clean) {
+            match val.as_ref() {
+                Value::String(s) => {
+                    if do_escape {
+                        push_html_escaped(out, s);
+                    } else {
+                        out.push_str(s);
+                    }
+                }
+                Value::Number(n) => {
+                    let _ = write!(out, "{n}");
+                }
+                Value::Bool(b) => {
+                    out.push_str(if *b { "true" } else { "false" });
+                }
+                Value::Null => {}
+                other => {
+                    let s = other.to_string();
+                    if do_escape {
+                        push_html_escaped(out, &s);
+                    } else {
+                        out.push_str(&s);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    let val = engine.eval_expr_with_filters_lookup(trimmed, scope.base, scope);
+    if do_escape {
+        push_html_escaped(out, &val);
+    } else {
+        out.push_str(&val);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_nodes<R: TemplateResolver + ?Sized>(
     engine: &BladeEngine,
     nodes: &[Node<'_>],
-    context: &BladeContext,
+    scope: &mut RenderScope<'_>,
     depth: usize,
     sections: Option<&HashMap<String, String>>,
+    resolver: &R,
+    options: RenderOptions<'_>,
     out: &mut String,
 ) -> Result<(), BladeError> {
     if depth > MAX_RENDER_DEPTH {
@@ -397,16 +737,34 @@ fn render_nodes(
         ));
     }
 
+    let filtering_fragment = options.fragment.is_some();
+
     for node in nodes {
         match node {
-            Node::Text { text, .. } => out.push_str(text),
+            Node::Text { text, .. } => {
+                if !filtering_fragment {
+                    out.push_str(text);
+                }
+            }
             Node::Comment { .. } => {}
             Node::Echo { expr, escaped, .. } => {
-                let val = engine.eval_expr_with_filters(expr, context);
-                if *escaped {
-                    push_html_escaped(out, &val);
+                if !filtering_fragment {
+                    render_echo(engine, expr, *escaped, scope, options, out);
+                }
+            }
+            Node::Fragment { name, body, .. } => {
+                if let Some(target) = options.fragment {
+                    if *name == target {
+                        let inner_opts = RenderOptions {
+                            escape_html: options.escape_html,
+                            fragment: None,
+                        };
+                        render_nodes(engine, body, scope, depth + 1, sections, resolver, inner_opts, out)?;
+                    } else {
+                        render_nodes(engine, body, scope, depth + 1, sections, resolver, options, out)?;
+                    }
                 } else {
-                    out.push_str(&val);
+                    render_nodes(engine, body, scope, depth + 1, sections, resolver, options, out)?;
                 }
             }
             Node::If {
@@ -416,14 +774,14 @@ fn render_nodes(
             } => {
                 let mut matched = false;
                 for branch in branches {
-                    if eval_conditional_branch(branch.kind, branch.condition, context, sections) {
-                        render_nodes(engine, &branch.body, context, depth + 1, sections, out)?;
+                    if eval_conditional_branch(branch.kind, branch.condition, scope, sections) {
+                        render_nodes(engine, &branch.body, scope, depth + 1, sections, resolver, options, out)?;
                         matched = true;
                         break;
                     }
                 }
                 if !matched && let Some(eb) = else_body {
-                    render_nodes(engine, eb, context, depth + 1, sections, out)?;
+                    render_nodes(engine, eb, scope, depth + 1, sections, resolver, options, out)?;
                 }
             }
             Node::ForEach {
@@ -437,14 +795,16 @@ fn render_nodes(
                     expr,
                     body,
                     empty_body.as_deref(),
-                    context,
+                    scope,
                     depth,
                     sections,
+                    resolver,
+                    options,
                     out,
                 )?;
             }
             Node::For { expr, body, .. } => {
-                render_for(engine, expr, body, context, depth, sections, out)?;
+                render_for(engine, expr, body, scope, depth, sections, resolver, options, out)?;
             }
             Node::Switch {
                 expr,
@@ -452,17 +812,18 @@ fn render_nodes(
                 default_body,
                 ..
             } => {
-                let target = strip_quotes(&context.eval_val(expr)).to_string();
+                let raw_target = scope.base.eval_val_with(scope, expr);
+                let target = strip_quotes(&raw_target).to_string();
                 let mut matched = false;
                 for c in cases {
                     if target == c.value {
-                        render_nodes(engine, &c.body, context, depth + 1, sections, out)?;
+                        render_nodes(engine, &c.body, scope, depth + 1, sections, resolver, options, out)?;
                         matched = true;
                         break;
                     }
                 }
                 if !matched && let Some(db) = default_body {
-                    render_nodes(engine, db, context, depth + 1, sections, out)?;
+                    render_nodes(engine, db, scope, depth + 1, sections, resolver, options, out)?;
                 }
             }
             Node::Section {
@@ -471,36 +832,55 @@ fn render_nodes(
                 body,
                 ..
             } => {
-                if inline_value.is_none() && sections.is_none() {
+                if inline_value.is_none() && (sections.is_none() || filtering_fragment) {
                     let _ = name;
-                    render_nodes(engine, body, context, depth + 1, sections, out)?;
+                    render_nodes(engine, body, scope, depth + 1, sections, resolver, options, out)?;
                 }
             }
             Node::StackOp {
                 kind, name, body, ..
             } => {
-                let mut buf = String::new();
-                render_nodes(engine, body, context, depth + 1, sections, &mut buf)?;
-                match kind {
-                    StackOpKind::Push => context.push_to_stack(name, buf),
-                    StackOpKind::Prepend => context.prepend_to_stack(name, buf),
+                if !filtering_fragment {
+                    let mut buf = String::new();
+                    render_nodes(engine, body, scope, depth + 1, sections, resolver, options, &mut buf)?;
+                    match kind {
+                        StackOpKind::Push => scope.base.push_to_stack(name, buf),
+                        StackOpKind::Prepend => scope.base.prepend_to_stack(name, buf),
+                    }
                 }
             }
             Node::Once { body, .. } => {
-                let key = format!("once_{}_{}", node_span_key(node), body.len());
-                if context.check_and_mark_once(&key) {
-                    render_nodes(engine, body, context, depth + 1, sections, out)?;
+                if !filtering_fragment {
+                    let key = format!("once_{}_{}", node_span_key(node), body.len());
+                    if scope.base.check_and_mark_once(&key) {
+                        render_nodes(engine, body, scope, depth + 1, sections, resolver, options, out)?;
+                    }
                 }
             }
             Node::ErrorBlock { field, body, .. } => {
-                if let Some(msg) = context.get_error(field) {
-                    let mut err_ctx = context.clone();
-                    err_ctx.insert("message", msg);
-                    render_nodes(engine, body, &err_ctx, depth + 1, sections, out)?;
+                if let Some(msg) = scope.base.get_error(field) {
+                    let saved = scope.locals.len();
+                    scope.locals.push(("message", ScopeValue::Owned(Value::String(msg))));
+                    let res = render_nodes(engine, body, scope, depth + 1, sections, resolver, options, out);
+                    scope.locals.truncate(saved);
+                    res?;
                 }
             }
             Node::InlineDirective { name, args, span } => {
-                render_inline_directive(engine, name, *args, *span, context, depth, sections, out)?;
+                if !filtering_fragment {
+                    render_inline_directive(
+                        engine,
+                        name,
+                        *args,
+                        *span,
+                        scope,
+                        depth,
+                        sections,
+                        resolver,
+                        options,
+                        out,
+                    )?;
+                }
             }
             Node::Component {
                 name,
@@ -518,9 +898,11 @@ fn render_nodes(
                     body,
                     *self_closing,
                     *span,
-                    context,
+                    scope,
                     depth,
                     sections,
+                    resolver,
+                    options,
                     out,
                 )?;
             }
@@ -539,7 +921,7 @@ fn node_span_key(node: &Node<'_>) -> usize {
 fn eval_conditional_branch(
     kind: ConditionalKind,
     condition: Option<&str>,
-    context: &BladeContext,
+    scope: &RenderScope<'_>,
     sections: Option<&HashMap<String, String>>,
 ) -> bool {
     let cond = condition.unwrap_or("").trim();
@@ -552,16 +934,16 @@ fn eval_conditional_branch(
                 let key = strip_quotes(sec_name);
                 return sections.is_some_and(|m| m.contains_key(key));
             }
-            context.eval_truthy(cond)
+            scope.base.eval_truthy_with(scope, cond)
         }
-        ConditionalKind::Unless => !context.eval_truthy(cond),
+        ConditionalKind::Unless => !scope.base.eval_truthy_with(scope, cond),
         ConditionalKind::Isset => {
             let var = cond.trim_start_matches('$');
-            context.get(var).is_some_and(|v| !v.is_null())
+            scope.lookup_val(var).is_some_and(|v| !v.is_null())
         }
         ConditionalKind::Empty => {
             let var = cond.trim_start_matches('$');
-            match context.get(var) {
+            match scope.lookup_val(var).as_deref() {
                 None => true,
                 Some(Value::Null) => true,
                 Some(Value::String(s)) => s.is_empty(),
@@ -574,11 +956,11 @@ fn eval_conditional_branch(
             let key = strip_quotes(cond);
             sections.is_some_and(|m| m.contains_key(key))
         }
-        ConditionalKind::Auth => context.eval_truthy("auth"),
-        ConditionalKind::Guest => context.eval_truthy("guest"),
-        ConditionalKind::Can => context.check_user_can(strip_quotes(cond)),
-        ConditionalKind::Cannot => !context.check_user_can(strip_quotes(cond)),
-        ConditionalKind::Role => context.check_user_has_role(strip_quotes(cond)),
+        ConditionalKind::Auth => scope.base.eval_truthy_with(scope, "auth"),
+        ConditionalKind::Guest => scope.base.eval_truthy_with(scope, "guest"),
+        ConditionalKind::Can => scope.base.check_user_can(strip_quotes(cond)),
+        ConditionalKind::Cannot => !scope.base.check_user_can(strip_quotes(cond)),
+        ConditionalKind::Role => scope.base.check_user_has_role(strip_quotes(cond)),
         ConditionalKind::Production => {
             std::env::var("APP_ENV").is_ok_and(|e| e.eq_ignore_ascii_case("production"))
         }
@@ -592,14 +974,16 @@ fn eval_conditional_branch(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_foreach(
+fn render_foreach<'a, R: TemplateResolver + ?Sized>(
     engine: &BladeEngine,
     expr: &str,
     body: &[Node<'_>],
     empty_body: Option<&[Node<'_>]>,
-    context: &BladeContext,
+    scope: &mut RenderScope<'a>,
     depth: usize,
     sections: Option<&HashMap<String, String>>,
+    resolver: &R,
+    options: RenderOptions<'_>,
     out: &mut String,
 ) -> Result<(), BladeError> {
     let Some(as_pos) = expr.find(" as ") else {
@@ -616,75 +1000,129 @@ fn render_foreach(
         (None, target.trim_start_matches('$'))
     };
 
-    match context.get(coll_expr) {
+    // Borrow langsung dari base context atau owned jika dari local scope
+    let borrowed: Option<*const Value> = scope.lookup_borrowed(coll_expr).map(|v| v as *const Value);
+    let owned_coll: Option<Value> = if borrowed.is_none() {
+        scope.lookup_val(coll_expr).map(|c| c.into_owned())
+    } else {
+        None
+    };
+    // Safety: borrowed pointer menunjuk ke `scope.base` (immutable) yang hidup selama `RenderScope`
+    let coll_ref: Option<&'a Value> = match (borrowed, owned_coll.as_ref()) {
+        (Some(ptr), _) => Some(unsafe { &*ptr }),
+        (None, Some(v)) => {
+            // Owned collection di-extend lifetime-nya hanya untuk loop ini melalui transmute-free slice/clone?
+            // Jika owned_coll ada, kita simpan di stack frame ini dan gunakan raw pointer yang aman karena owned_coll hidup sampai akhir fungsi ini
+            Some(unsafe { &*(v as *const Value) })
+        }
+        (None, None) => None,
+    };
+
+    match coll_ref {
         Some(Value::Array(items)) if !items.is_empty() => {
             let total = items.len();
-            let mut iter_ctx = context.clone();
             let loop_depth = depth + 1;
+            let saved_locals = scope.locals.len();
+            scope.loop_stack.push(LoopMeta {
+                index: 0,
+                count: total,
+                depth: loop_depth,
+            });
+            let item_slot = scope.locals.len();
+            scope.locals.push((
+                unsafe { std::mem::transmute::<&str, &'a str>(item_var) },
+                ScopeValue::Borrowed(&items[0]),
+            ));
+            let key_slot = key_var.map(|k| {
+                let slot = scope.locals.len();
+                scope.locals.push((
+                    unsafe { std::mem::transmute::<&str, &'a str>(k) },
+                    ScopeValue::Index(0),
+                ));
+                slot
+            });
+
+            let mut res = Ok(());
             for (idx, item) in items.iter().enumerate() {
-                iter_ctx.insert_val(item_var, item.clone());
-                if let Some(k) = key_var {
-                    iter_ctx.insert_val(k, json!(idx));
+                scope.locals[item_slot].1 = ScopeValue::Borrowed(item);
+                if let Some(ks) = key_slot {
+                    scope.locals[ks].1 = ScopeValue::Index(idx);
                 }
-                iter_ctx.insert_val(
-                    "loop",
-                    json!({
-                        "index": idx,
-                        "iteration": idx + 1,
-                        "remaining": total - (idx + 1),
-                        "count": total,
-                        "first": idx == 0,
-                        "last": idx == total - 1,
-                        "even": (idx + 1) % 2 == 0,
-                        "odd": (idx + 1) % 2 != 0,
-                        "depth": loop_depth,
-                    }),
-                );
-                render_nodes(engine, body, &iter_ctx, loop_depth, sections, out)?;
+                if let Some(meta) = scope.loop_stack.last_mut() {
+                    meta.index = idx;
+                }
+                if let Err(e) = render_nodes(engine, body, scope, loop_depth, sections, resolver, options, out) {
+                    res = Err(e);
+                    break;
+                }
             }
+
+            scope.locals.truncate(saved_locals);
+            scope.loop_stack.pop();
+            res?;
         }
         Some(Value::Object(map)) if !map.is_empty() => {
             let total = map.len();
-            let mut iter_ctx = context.clone();
             let loop_depth = depth + 1;
+            let saved_locals = scope.locals.len();
+            scope.loop_stack.push(LoopMeta {
+                index: 0,
+                count: total,
+                depth: loop_depth,
+            });
+            let item_slot = scope.locals.len();
+            let first_val = map.values().next().unwrap();
+            scope.locals.push((
+                unsafe { std::mem::transmute::<&str, &'a str>(item_var) },
+                ScopeValue::Borrowed(first_val),
+            ));
+            let key_slot = key_var.map(|k| {
+                let slot = scope.locals.len();
+                scope.locals.push((
+                    unsafe { std::mem::transmute::<&str, &'a str>(k) },
+                    ScopeValue::Key(""),
+                ));
+                slot
+            });
+
+            let mut res = Ok(());
             for (idx, (k, v)) in map.iter().enumerate() {
-                iter_ctx.insert_val(item_var, v.clone());
-                if let Some(kv) = key_var {
-                    iter_ctx.insert_val(kv, json!(k));
+                scope.locals[item_slot].1 = ScopeValue::Borrowed(v);
+                if let Some(ks) = key_slot {
+                    scope.locals[ks].1 = ScopeValue::Key(unsafe { std::mem::transmute::<&str, &'a str>(k.as_str()) });
                 }
-                iter_ctx.insert_val(
-                    "loop",
-                    json!({
-                        "index": idx,
-                        "iteration": idx + 1,
-                        "remaining": total - (idx + 1),
-                        "count": total,
-                        "first": idx == 0,
-                        "last": idx == total - 1,
-                        "even": (idx + 1) % 2 == 0,
-                        "odd": (idx + 1) % 2 != 0,
-                        "depth": loop_depth,
-                    }),
-                );
-                render_nodes(engine, body, &iter_ctx, loop_depth, sections, out)?;
+                if let Some(meta) = scope.loop_stack.last_mut() {
+                    meta.index = idx;
+                }
+                if let Err(e) = render_nodes(engine, body, scope, loop_depth, sections, resolver, options, out) {
+                    res = Err(e);
+                    break;
+                }
             }
+
+            scope.locals.truncate(saved_locals);
+            scope.loop_stack.pop();
+            res?;
         }
         _ => {
             if let Some(eb) = empty_body {
-                render_nodes(engine, eb, context, depth + 1, sections, out)?;
+                render_nodes(engine, eb, scope, depth + 1, sections, resolver, options, out)?;
             }
         }
     }
     Ok(())
 }
 
-fn render_for(
+#[allow(clippy::too_many_arguments)]
+fn render_for<'a, R: TemplateResolver + ?Sized>(
     engine: &BladeEngine,
     expr: &str,
     body: &[Node<'_>],
-    context: &BladeContext,
+    scope: &mut RenderScope<'a>,
     depth: usize,
     sections: Option<&HashMap<String, String>>,
+    resolver: &R,
+    options: RenderOptions<'_>,
     out: &mut String,
 ) -> Result<(), BladeError> {
     if let Some((left, right)) = expr.split_once(" in ") {
@@ -693,11 +1131,20 @@ fn render_for(
             let start: i64 = s_str.trim().parse().unwrap_or(0);
             let end: i64 = e_str.trim().parse().unwrap_or(0);
             if start < end {
-                let mut iter_ctx = context.clone();
+                let saved = scope.locals.len();
+                let slot = scope.locals.len();
+                scope.locals.push((
+                    unsafe { std::mem::transmute::<&str, &'a str>(var) },
+                    ScopeValue::Owned(json!(start)),
+                ));
                 for i in start..end {
-                    iter_ctx.insert_val(var, json!(i));
-                    render_nodes(engine, body, &iter_ctx, depth + 1, sections, out)?;
+                    scope.locals[slot].1 = ScopeValue::Owned(json!(i));
+                    if let Err(e) = render_nodes(engine, body, scope, depth + 1, sections, resolver, options, out) {
+                        scope.locals.truncate(saved);
+                        return Err(e);
+                    }
                 }
+                scope.locals.truncate(saved);
             }
             return Ok(());
         }
@@ -712,11 +1159,20 @@ fn render_for(
         if let Some((_, bound_str)) = parts[1].split_once('<') {
             let end: i64 = bound_str.trim().parse().unwrap_or(0);
             if start < end {
-                let mut iter_ctx = context.clone();
+                let saved = scope.locals.len();
+                let slot = scope.locals.len();
+                scope.locals.push((
+                    unsafe { std::mem::transmute::<&str, &'a str>(var) },
+                    ScopeValue::Owned(json!(start)),
+                ));
                 for i in start..end {
-                    iter_ctx.insert_val(var, json!(i));
-                    render_nodes(engine, body, &iter_ctx, depth + 1, sections, out)?;
+                    scope.locals[slot].1 = ScopeValue::Owned(json!(i));
+                    if let Err(e) = render_nodes(engine, body, scope, depth + 1, sections, resolver, options, out) {
+                        scope.locals.truncate(saved);
+                        return Err(e);
+                    }
                 }
+                scope.locals.truncate(saved);
             }
         }
     }
@@ -724,25 +1180,27 @@ fn render_for(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_inline_directive(
+fn render_inline_directive<R: TemplateResolver + ?Sized>(
     engine: &BladeEngine,
     name: &str,
     args: Option<&str>,
     span: Span,
-    context: &BladeContext,
+    scope: &mut RenderScope<'_>,
     depth: usize,
     sections: Option<&HashMap<String, String>>,
+    resolver: &R,
+    options: RenderOptions<'_>,
     out: &mut String,
 ) -> Result<(), BladeError> {
     let raw_args = args.unwrap_or("").trim();
     match name {
         "csrf" => {
-            let tok = context
-                .get("csrf_token")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let tok = scope
+                .lookup_val("csrf_token")
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
             out.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"");
-            push_html_escaped(out, tok);
+            push_html_escaped(out, &tok);
             out.push_str("\">");
         }
         "method" => {
@@ -764,27 +1222,49 @@ fn render_inline_directive(
         }
         "stack" => {
             let stack_name = strip_quotes(raw_args);
-            out.push_str(&context.get_stack(stack_name));
+            out.push_str(&scope.base.get_stack(stack_name));
         }
         "include" | "includeIf" | "includeWhen" | "includeUnless" => {
             let parsed = BladeContext::split_arguments(raw_args);
             let (should_render, path_idx, data_idx) = match name {
-                "includeWhen" if parsed.len() >= 2 => (context.eval_truthy(&parsed[0]), 1, 2),
-                "includeUnless" if parsed.len() >= 2 => (!context.eval_truthy(&parsed[0]), 1, 2),
+                "includeWhen" if parsed.len() >= 2 => (scope.base.eval_truthy_with(scope, &parsed[0]), 1, 2),
+                "includeUnless" if parsed.len() >= 2 => (!scope.base.eval_truthy_with(scope, &parsed[0]), 1, 2),
                 _ => (true, 0, 1),
             };
             if should_render && let Some(path_raw) = parsed.get(path_idx) {
                 let path = strip_quotes(path_raw);
                 validate_safe_template_path(path, span)?;
-                if let Some(tmpl) = lookup_template(engine, path) {
-                    let mut sub_ctx = context.clone();
+                if let Some(tmpl) = resolver.resolve(path) {
                     if let Some(data_raw) = parsed.get(data_idx) {
-                        for (k, v) in BladeContext::parse_blade_array(data_raw, context) {
-                            sub_ctx.insert(&k, v);
+                        let pairs = BladeContext::parse_blade_array(data_raw, scope.base);
+                        if !pairs.is_empty() {
+                            let mut sub_ctx = scope.base.clone();
+                            for (k, v) in pairs {
+                                sub_ctx.insert(&k, v);
+                            }
+                            let mut sub_scope = RenderScope::new(&sub_ctx);
+                            let rendered = render_source_with_depth(
+                                engine,
+                                &tmpl,
+                                &mut sub_scope,
+                                depth + 1,
+                                sections,
+                                resolver,
+                                options,
+                            )?;
+                            out.push_str(&rendered);
+                            return Ok(());
                         }
                     }
-                    let rendered =
-                        render_source_with_depth(engine, tmpl, &sub_ctx, depth + 1, sections)?;
+                    let rendered = render_source_with_depth(
+                        engine,
+                        &tmpl,
+                        scope,
+                        depth + 1,
+                        sections,
+                        resolver,
+                        options,
+                    )?;
                     out.push_str(&rendered);
                 } else if name == "include" {
                     out.push_str(&format!("<!-- Include '{}' not found -->", path));
@@ -792,7 +1272,7 @@ fn render_inline_directive(
             }
         }
         "checked" | "selected" | "disabled" | "readonly" | "required" => {
-            if context.eval_truthy(raw_args) {
+            if scope.base.eval_truthy_with(scope, raw_args) {
                 out.push_str(name);
             }
         }
@@ -808,7 +1288,7 @@ fn render_inline_directive(
                     continue;
                 }
                 if let Some((lhs, rhs)) = item.split_once("=>") {
-                    if context.eval_truthy(rhs.trim()) {
+                    if scope.base.eval_truthy_with(scope, rhs.trim()) {
                         let c = strip_quotes(lhs);
                         if !c.is_empty() {
                             active.push(c.to_string());
@@ -839,7 +1319,7 @@ fn render_inline_directive(
                     continue;
                 }
                 if let Some((lhs, rhs)) = item.split_once("=>") {
-                    if context.eval_truthy(rhs.trim()) {
+                    if scope.base.eval_truthy_with(scope, rhs.trim()) {
                         let st = strip_quotes(lhs);
                         if !st.is_empty() {
                             active.push(st.to_string());
@@ -890,16 +1370,16 @@ fn render_inline_directive(
         }
         "json" => {
             let clean_var = raw_args.trim_start_matches('$');
-            let json_str = context
-                .get(clean_var)
-                .and_then(|v| serde_json::to_string(v).ok())
+            let json_str = scope
+                .lookup_val(clean_var)
+                .and_then(|v| serde_json::to_string(v.as_ref()).ok())
                 .unwrap_or_else(|| "null".to_string());
             out.push_str(&json_str);
         }
         "dump" | "dd" => {
             let clean_var = raw_args.trim_start_matches('$');
-            let json_str = if let Some(val) = context.get(clean_var) {
-                serde_json::to_string_pretty(val).unwrap_or_default()
+            let json_str = if let Some(val) = scope.lookup_val(clean_var) {
+                serde_json::to_string_pretty(val.as_ref()).unwrap_or_default()
             } else {
                 format!("Variable '{}' not found", raw_args)
             };
@@ -907,6 +1387,7 @@ fn render_inline_directive(
             push_html_escaped(out, &json_str);
             out.push_str("</pre>");
         }
+        #[cfg(feature = "wasm")]
         "wasm" => {
             let parts = BladeContext::split_arguments(raw_args);
             if parts.len() >= 2 {
@@ -914,7 +1395,7 @@ fn render_inline_directive(
                 let func_name = strip_quotes(&parts[1]);
                 let arg = parts
                     .get(2)
-                    .map(|m| context.eval_val(m))
+                    .map(|m| scope.base.eval_val_with(scope, m))
                     .unwrap_or_default();
                 match engine
                     .plugin_runner
@@ -925,6 +1406,7 @@ fn render_inline_directive(
                 }
             }
         }
+        #[cfg(feature = "indonesian-script")]
         "eval_is" => {
             let parts = BladeContext::split_arguments(raw_args);
             if parts.len() >= 2 {
@@ -933,7 +1415,7 @@ fn render_inline_directive(
                 let func_name = strip_quotes(&parts[1]);
                 let mut args_vec = Vec::new();
                 for arg in parts.iter().skip(2) {
-                    let evaled = context.eval_val(arg.trim());
+                    let evaled = scope.base.eval_val_with(scope, arg.trim());
                     if let Ok(num) = evaled.parse::<f64>() {
                         args_vec.push(json!(num));
                     } else if evaled == "true" {
@@ -969,6 +1451,7 @@ fn render_inline_directive(
                 }
             }
         }
+        #[cfg(feature = "indonesian-script")]
         "is" | "script" => {
             let script_name = strip_quotes(raw_args);
             validate_safe_template_path(script_name, span)?;
@@ -992,6 +1475,7 @@ fn render_inline_directive(
             out.push_str(&compiled_js);
             out.push_str("\n</script>");
         }
+        #[cfg(feature = "production-shield")]
         "productionShield" => {
             out.push_str(BladeEngine::production_shield_html());
         }
@@ -1000,7 +1484,7 @@ fn render_inline_directive(
                 && let Ok(directives) = lock.read()
                 && let Some(dir) = directives.get(name)
             {
-                out.push_str(&(dir.handler)(raw_args, engine, context));
+                out.push_str(&(dir.handler)(raw_args, engine, scope.base));
                 return Ok(());
             }
             out.push('@');
@@ -1016,7 +1500,7 @@ fn render_inline_directive(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_component(
+fn render_component<R: TemplateResolver + ?Sized>(
     engine: &BladeEngine,
     tag_name: &str,
     raw_attrs: &str,
@@ -1024,9 +1508,11 @@ fn render_component(
     body: &[Node<'_>],
     self_closing: bool,
     span: Span,
-    context: &BladeContext,
+    scope: &mut RenderScope<'_>,
     depth: usize,
     sections: Option<&HashMap<String, String>>,
+    resolver: &R,
+    options: RenderOptions<'_>,
     out: &mut String,
 ) -> Result<(), BladeError> {
     validate_safe_template_path(tag_name, span)?;
@@ -1041,17 +1527,17 @@ fn render_component(
 
     let comp_template = candidates
         .iter()
-        .find_map(|c| engine.templates.get(c).map(String::as_str));
+        .find_map(|c| resolver.resolve(c));
 
     if let Some(tmpl) = comp_template {
-        let mut sub_ctx = context.clone();
+        let mut sub_ctx = scope.base.clone();
         for (bound, key, val) in parse_component_attrs(raw_attrs) {
             if bound {
                 let clean_expr = val.trim_start_matches('$');
-                if let Some(v) = context.get(clean_expr) {
-                    sub_ctx.insert(key, v.clone());
+                if let Some(v) = scope.lookup_val(clean_expr) {
+                    sub_ctx.insert(key, v.into_owned());
                 } else {
-                    sub_ctx.insert(key, context.eval_val(val));
+                    sub_ctx.insert(key, scope.base.eval_val_with(scope, val));
                 }
             } else {
                 sub_ctx.insert(key, val);
@@ -1064,21 +1550,32 @@ fn render_component(
                 render_nodes(
                     engine,
                     &slot.body,
-                    context,
+                    scope,
                     depth + 1,
                     sections,
+                    resolver,
+                    options,
                     &mut slot_out,
                 )?;
                 sub_ctx.insert(slot.name, slot_out);
             }
             let mut body_out = String::new();
-            render_nodes(engine, body, context, depth + 1, sections, &mut body_out)?;
+            render_nodes(engine, body, scope, depth + 1, sections, resolver, options, &mut body_out)?;
             let trimmed = body_out.trim().to_string();
             sub_ctx.insert("slot", trimmed.clone());
             sub_ctx.insert("$slot", trimmed);
         }
 
-        let rendered = render_source_with_depth(engine, tmpl, &sub_ctx, depth + 1, sections)?;
+        let mut sub_scope = RenderScope::new(&sub_ctx);
+        let rendered = render_source_with_depth(
+            engine,
+            &tmpl,
+            &mut sub_scope,
+            depth + 1,
+            sections,
+            resolver,
+            options,
+        )?;
         out.push_str(&rendered);
     } else {
         out.push_str("<x-");
@@ -1091,7 +1588,7 @@ fn render_component(
             out.push_str("/>");
         } else {
             out.push('>');
-            render_nodes(engine, body, context, depth + 1, sections, out)?;
+            render_nodes(engine, body, scope, depth + 1, sections, resolver, options, out)?;
             out.push_str("</x-");
             out.push_str(tag_name);
             out.push('>');
@@ -1243,10 +1740,13 @@ mod tests {
             .unwrap_err();
         assert_eq!(err_inc.kind, BladeErrorKind::InvalidTemplatePath);
 
-        let err_is = engine
-            .render_string_v2("@is('../../secret')", &ctx)
-            .unwrap_err();
-        assert_eq!(err_is.kind, BladeErrorKind::InvalidTemplatePath);
+        #[cfg(feature = "indonesian-script")]
+        {
+            let err_is = engine
+                .render_string_v2("@is('../../secret')", &ctx)
+                .unwrap_err();
+            assert_eq!(err_is.kind, BladeErrorKind::InvalidTemplatePath);
+        }
     }
 
     #[test]
