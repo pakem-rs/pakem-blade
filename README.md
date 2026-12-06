@@ -24,7 +24,8 @@
 - 🛡️ **Production Shield**: Direktif `@productionShield` (Anti-Inspect element, Anti-DevTools shortcut interception, loop anti-debugger, dan CSS user-select blocker).
 - ⚡ **HTML Minification**: Minifikasi HTML terintegrasi secepat kilat (`.minify()`).
 - 🚀 **Asset Bundler**: `@vite(['resources/css/app.css', 'resources/js/app.js'])` dan helper `mix('...')`.
-- 🪄 **Filter Pipeline**: `{{ $nominal | rupiah }}`, `{{ $title | slug | uppercase }}`, `{{ $body | limit:100 }}`.
+- 🪄 **Filter Pipeline**: `{{ nominal | rupiah }}`, `{{ title | slug | uppercase }}`, `{{ body | limit:100 }}` (tanda `$` opsional).
+- 🧩 **Fragments & Modular Features**: Dukungan `@fragment('name') ... @endfragment` dan feature flags (`indonesian-script`, `wasm`, `production-shield`).
 - 🔌 **Extensible Plugin Runner**: Dukungan eksekusi WebAssembly Sandbox (`@wasm`) dan Indonesian Script (`@eval_is`).
 
 ---
@@ -35,7 +36,7 @@ Tambahkan ke `Cargo.toml`:
 
 ```toml
 [dependencies]
-pakem-blade = "1.0.5"
+pakem-blade = "1.2.0"
 serde_json = "1.0"
 ```
 
@@ -50,7 +51,7 @@ fn main() {
     let mut engine = BladeEngine::new();
 
     // Simpan template ke memory (atau letakkan di folder resources/views/**/*.blade.rs)
-    engine.register_template("greeting", "<h1>Halo, {{ $nama }}!</h1>");
+    engine.register_template("greeting", "<h1>Halo, {{ nama }}!</h1>");
 
     let mut context = BladeContext::new();
     context.insert("nama", "Kawan Rust");
