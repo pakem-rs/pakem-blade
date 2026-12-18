@@ -25,7 +25,7 @@
 - ⚡ **HTML Minification**: Minifikasi HTML terintegrasi secepat kilat (`.minify()`).
 - 🚀 **Asset Bundler**: `@vite(['resources/css/app.css', 'resources/js/app.js'])` dan helper `mix('...')`.
 - 🪄 **Filter Pipeline**: `{{ nominal | rupiah }}`, `{{ title | slug | uppercase }}`, `{{ body | limit:100 }}` (tanda `$` opsional).
-- 🧩 **Fragments & Modular Features**: Dukungan `@fragment('name') ... @endfragment` dan feature flags (`indonesian-script`, `wasm`, `production-shield`).
+- 🧩 **Fragments, `SafeHtml` Anti-XSS & Modular Features**: Dukungan `@fragment('name') ... @endfragment`, batas keamanan `SafeHtml` / `IntoSafeHtml` (`BladeContext::insert_raw` + sanitasi `ammonia` via feature `sanitize`), dan feature flags (`indonesian-script`, `wasm`, `production-shield`, `sanitize`).
 - 🔌 **Extensible Plugin Runner**: Dukungan eksekusi WebAssembly Sandbox (`@wasm`) dan Indonesian Script (`@eval_is`).
 
 ---
@@ -36,7 +36,7 @@ Tambahkan ke `Cargo.toml`:
 
 ```toml
 [dependencies]
-pakem-blade = "1.2.0"
+pakem-blade = "1.3.0"
 serde_json = "1.0"
 ```
 
