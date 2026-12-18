@@ -683,12 +683,23 @@ fn render_echo(
         }
         if let Some(val) = scope.lookup_val(clean) {
             match val.as_ref() {
-                Value::String(s) => {
-                    if do_escape {
-                        push_html_escaped(out, s);
-                    } else {
-                        out.push_str(s);
+                Value::Object(map)
+                    if map.len() == 1 && map.contains_key(crate::safe_html::SAFE_HTML_MARKER_KEY) =>
+                {
+                    if let Some(Value::String(s)) =
+                        map.get(crate::safe_html::SAFE_HTML_MARKER_KEY)
+                    {
+                        if escaped && options.escape_html {
+                            push_html_escaped(out, s);
+                        } else {
+                            out.push_str(s);
+                        }
                     }
+                }
+                Value::String(s) => {
+                    // Wave 3: `{!! expr !!}` tidak lagi mengizinkan bypass string mentah;
+                    // hanya `SafeHtml` yang boleh keluar tanpa HTML-escaping.
+                    push_html_escaped(out, s);
                 }
                 Value::Number(n) => {
                     let _ = write!(out, "{n}");
@@ -699,11 +710,7 @@ fn render_echo(
                 Value::Null => {}
                 other => {
                     let s = other.to_string();
-                    if do_escape {
-                        push_html_escaped(out, &s);
-                    } else {
-                        out.push_str(&s);
-                    }
+                    push_html_escaped(out, &s);
                 }
             }
             return;
@@ -711,11 +718,8 @@ fn render_echo(
     }
 
     let val = engine.eval_expr_with_filters_lookup(trimmed, scope.base, scope);
-    if do_escape {
-        push_html_escaped(out, &val);
-    } else {
-        out.push_str(&val);
-    }
+    let _ = do_escape;
+    push_html_escaped(out, &val);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1669,16 +1673,18 @@ mod tests {
         let engine = BladeEngine::empty();
         let mut ctx = BladeContext::new();
         ctx.insert("title", "<script>alert(1)</script>");
-        ctx.insert("raw_html", "<strong>Aman</strong>");
+        ctx.insert_raw("raw_html", crate::SafeHtml::trust_raw_unchecked("<strong>Aman</strong>"));
+        ctx.insert("plain_untrusted", "<script>xss()</script>");
         ctx.insert("price", 150000);
         ctx.insert("slug_src", "Pakem Blade V2");
 
-        let tmpl = "<h1>{{ $title }}</h1><div>{!! $raw_html !!}</div><p>{{ $price | rupiah }} - {{ $slug_src | slug | uppercase }}</p>";
+        let tmpl = "<h1>{{ $title }}</h1><div>{!! $raw_html !!}</div><span>{!! $plain_untrusted !!}</span><p>{{ $price | rupiah }} - {{ $slug_src | slug | uppercase }}</p>";
         let old_out = engine.render_string(tmpl, &ctx);
         let new_out = engine.render_string_v2(tmpl, &ctx).expect("v2 render");
         assert_eq!(new_out, old_out);
         assert!(new_out.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(new_out.contains("<strong>Aman</strong>"));
+        assert!(new_out.contains("<span>&lt;script&gt;xss()&lt;/script&gt;</span>"));
     }
 
     #[test]

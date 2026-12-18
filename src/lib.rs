@@ -3,6 +3,9 @@ pub mod cache;
 pub mod lexer;
 pub mod parser;
 pub mod renderer;
+pub mod safe_html;
+
+pub use safe_html::{IntoSafeHtml, SafeHtml};
 
 use std::borrow::Cow;
 use regex::Regex;
@@ -86,6 +89,13 @@ impl BladeContext {
     pub fn insert_val(&mut self, key: &str, value: Value) {
         let clean_key = key.trim().trim_start_matches('$');
         self.data.insert(clean_key.to_string(), value);
+    }
+
+    /// Masukkan [`SafeHtml`] untuk dirender mentah pada direktif `{!! expr !!}`.
+    ///
+    /// Hanya menerima tipe yang mengimplementasikan [`IntoSafeHtml`] (tidak menerima `String`/`&str`).
+    pub fn insert_raw(&mut self, key: &str, html: impl IntoSafeHtml) {
+        self.insert(key, html.into_safe_html());
     }
 
     /// Ambil nilai variabel. Mendukung dot-notation (misal: "user.profile.name" atau "items.0.title").

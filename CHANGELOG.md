@@ -6,6 +6,17 @@ Format pencatatan mengacu pada [Keep a Changelog](https://keepachangelog.com/en/
 
 ---
 
+## [1.3.0] - 2026-12-19
+
+### 🛡️ Phase 10b — `SafeHtml`, `IntoSafeHtml` & Batas Anti-XSS `{!! expr !!}`
+- **`SafeHtml` & Feature `sanitize` (`src/safe_html.rs`, `Cargo.toml`)**:
+  - Menambahkan `SafeHtml` dengan field dalam privat, `SafeHtml::clean` berbasis `ammonia` (allowlist tag/atribut aman, menghapus `<script>`/`<iframe>`/`<object>`/`on*`/`javascript:`/`data:`, memaksa `rel="noopener noreferrer"`), dan escape hatch eksplisit `SafeHtml::trust_raw_unchecked`.
+  - Menambahkan trait `IntoSafeHtml` (hanya untuk `SafeHtml` & `&SafeHtml`) serta `BladeContext::insert_raw` sehingga string biasa ditolak pada waktu kompilasi.
+- **Penegakan Render `{!! expr !!}` (`src/renderer.rs`)**:
+  - Hanya nilai bertipe `SafeHtml` yang dirender mentah; `String`/`&str` biasa otomatis di-escape dengan `push_html_escaped`.
+
+---
+
 ## [1.2.0] - 2026-12-04
 
 ### ✨ Template Fragments, Modular Features & Expression Helpers
