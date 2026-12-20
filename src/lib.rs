@@ -1,10 +1,25 @@
+pub mod analyzer;
+pub mod arena;
 pub mod ast;
 pub mod cache;
+pub mod diagnostic;
 pub mod lexer;
 pub mod parser;
 pub mod renderer;
 pub mod safe_html;
 
+pub use analyzer::{
+    AnalysisResult, AnalyzerConfig, ComponentContract, SafeIncludeRoot, VisitColor, analyze_dir,
+    analyze_dir_with_config,
+};
+pub use arena::{
+    ArenaLimits, ArenaNode, ArenaTemplate, AttrKind, AttrSpan, NodeId, NodeKind, parse_arena,
+    render_arena_into,
+};
+pub use diagnostic::{
+    ByteSpan, Diagnostic, DiagnosticBag, DiagnosticError, FileId, InputType, Severity, SourceSpan,
+    SourceTable, line_col_utf8,
+};
 pub use safe_html::{IntoSafeHtml, SafeHtml};
 
 use std::borrow::Cow;
@@ -1357,7 +1372,10 @@ impl BladeEngine {
                         format!("{}/{}", prefix, file_name)
                     };
                     Self::collect_templates(base_path, &new_prefix, out);
-                } else if file_name.ends_with(".blade.rs") || file_name.ends_with(".html") {
+                } else if file_name.ends_with(".blade.rs")
+                    || file_name.ends_with(".blade")
+                    || file_name.ends_with(".html")
+                {
                     match fs::read_to_string(&file_path) {
                         Ok(content) => {
                             let template_name = if prefix.is_empty() {
@@ -1368,12 +1386,11 @@ impl BladeEngine {
                             let normalized = template_name.replace('\\', "/");
                             out.insert(normalized.clone(), content.clone());
 
-                            if normalized.ends_with(".blade.rs") {
-                                let without_ext = normalized.strip_suffix(".blade.rs").unwrap();
-                                out.insert(without_ext.to_string(), content.clone());
-                                out.insert(without_ext.replace('/', "."), content.clone());
-                            } else if normalized.ends_with(".html") {
-                                let without_ext = normalized.strip_suffix(".html").unwrap();
+                            if let Some(without_ext) = normalized
+                                .strip_suffix(".blade.rs")
+                                .or_else(|| normalized.strip_suffix(".blade"))
+                                .or_else(|| normalized.strip_suffix(".html"))
+                            {
                                 out.insert(without_ext.to_string(), content.clone());
                                 out.insert(without_ext.replace('/', "."), content.clone());
                             }

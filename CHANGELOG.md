@@ -6,6 +6,19 @@ Format pencatatan mengacu pada [Keep a Changelog](https://keepachangelog.com/en/
 
 ---
 
+## [1.4.0] - 2026-12-21
+
+### ✨ Five Cores — `Diagnostic`, 3-Color DFS `Analyzer`, & Zero-Copy Arena AST Component Slots
+- **Diagnostik Terstruktur (`src/diagnostic.rs`)**:
+  - Menambahkan modul `std`-only `diagnostic` dengan `Severity`, `InputType`, `FileId`, `SourceTable` (path deduplication), `ByteSpan`, `SourceSpan`, `line_col_utf8`, `Diagnostic`, dan `DiagnosticBag`.
+- **Static Analyzer 3-Color DFS & Path Guard (`src/analyzer.rs`)**:
+  - Menambahkan `SafeIncludeRoot` (`resolve`, `resolve_with_extensions`), deteksi siklus berbasis 3-color DFS (`BLADE-E006`) yang tetap meloloskan diamond include, validasi duplikasi `@section` (`BLADE-W001`), batas kedalaman (`BLADE-E005`), batas ukuran (`BLADE-E004`), dan proteksi path traversal/symlink (`BLADE-E003`).
+  - Mendukung ekstensi `.blade` di `SafeIncludeRoot` dan `BladeEngine::collect_templates` selain `.blade.rs`, `.blade.php`, dan `.html`.
+- **Zero-Copy Arena AST & Blade Component Slots (`src/arena.rs`)**:
+  - Menambahkan `ArenaTemplate` datar dengan `NodeId`, `AttrSpan`, parser single-pass `parse_arena` tanpa regex, serta `render_arena_into` (lazy slot slice, scope komponen terisolasi, single `&mut String` buffer, batas `SafeHtml`, dan validasi `@props` / `<x-slot:...>` pada analyzer: `BLADE-E010`..`BLADE-E012`, `BLADE-E020`..`BLADE-E023`).
+
+---
+
 ## [1.3.1] - 2026-12-20
 
 ### 🐛 Perbaikan Issue #27 & #26 Support
