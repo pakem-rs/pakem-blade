@@ -48,3 +48,31 @@ fn raw_blade_echo_only_unscapes_safe_html() {
     #[cfg(feature = "sanitize")]
     assert!(html.contains("B:<p><strong>Aman</strong></p>"));
 }
+
+#[test]
+fn htmlspecialchars_decode_renders_safe_html_and_strips_xss() {
+    let engine = BladeEngine::empty();
+    let mut ctx = BladeContext::new();
+    ctx.insert(
+        "encoded",
+        "&lt;p&gt;Halo &lt;strong&gt;Dunia&lt;/strong&gt;&lt;/p&gt;&lt;script&gt;alert(1)&lt;/script&gt;",
+    );
+
+    let html_fn = engine
+        .render_string_v2("{!! htmlspecialchars_decode($encoded) !!}", &ctx)
+        .expect("render fn");
+    assert!(html_fn.contains("<p>Halo <strong>Dunia</strong></p>"));
+    assert!(!html_fn.contains("<script>"));
+
+    let html_pipe = engine
+        .render_string_v2("{!! $encoded | htmlspecialchars_decode !!}", &ctx)
+        .expect("render pipe");
+    assert!(html_pipe.contains("<p>Halo <strong>Dunia</strong></p>"));
+    assert!(!html_pipe.contains("<script>"));
+
+    // Dalam {{ ... }}, tetap di-escape sebagai teks biasa
+    let escaped = engine
+        .render_string_v2("{{ htmlspecialchars_decode($encoded) }}", &ctx)
+        .expect("render escaped");
+    assert!(escaped.contains("&lt;p&gt;Halo"));
+}

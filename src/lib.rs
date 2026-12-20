@@ -98,6 +98,11 @@ impl BladeContext {
         self.insert(key, html.into_safe_html());
     }
 
+    /// Periksa apakah kunci (atau path dot-notation) sudah disetel di dalam context.
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+
     /// Ambil nilai variabel. Mendukung dot-notation (misal: "user.profile.name" atau "items.0.title").
     pub fn get(&self, key: &str) -> Option<&Value> {
         let key = key.trim().trim_start_matches('$');
@@ -1499,13 +1504,29 @@ impl BladeEngine {
         context: &BladeContext,
         lookup: &L,
     ) -> Option<String> {
-        if self.functions.is_empty() || !expr.ends_with(')') {
+        if !expr.ends_with(')') {
             return None;
         }
         let open = expr.find('(')?;
         let name = expr[..open].trim();
-        let func = self.functions.get(name)?;
         let inner = expr[open + 1..expr.len() - 1].trim();
+
+        if name == "htmlspecialchars_decode" {
+            let arg_val = if let Some(val) = lookup.lookup_val(inner) {
+                match val.as_ref() {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                }
+            } else {
+                context.eval_val_with(lookup, inner)
+            };
+            return Some(crate::safe_html::htmlspecialchars_decode(&arg_val));
+        }
+
+        if self.functions.is_empty() {
+            return None;
+        }
+        let func = self.functions.get(name)?;
         let mut args = Vec::new();
         if !inner.is_empty() {
             for raw_arg in BladeContext::split_arguments(inner) {
@@ -1532,6 +1553,7 @@ impl BladeEngine {
     /// Terapkan filter pada nilai string (Native Rust Filters + WASM Sandbox Fallback)
     fn apply_filter(&self, filter_name: &str, args: &[&str], input: &str) -> String {
         match filter_name {
+            "htmlspecialchars_decode" => crate::safe_html::htmlspecialchars_decode(input),
             // Native Filter: Format Mata Uang Rupiah
             "rupiah" | "formatRupiah" => Self::format_rupiah(input),
 

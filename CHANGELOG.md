@@ -6,6 +6,17 @@ Format pencatatan mengacu pada [Keep a Changelog](https://keepachangelog.com/en/
 
 ---
 
+## [1.3.1] - 2026-12-20
+
+### 🐛 Perbaikan Issue #27 & #26 Support
+- **Feature `sanitize` Aktif Bawaan (`Cargo.toml`)**:
+  - Memasukkan `"sanitize"` ke `default` features agar `SafeHtml::clean(...)` langsung menyaring & merender tag HTML aman (`<p>`, `<strong>`, `<a href="...">` dengan `rel="noopener noreferrer"`) tanpa konfigurasi tambahan.
+- **`htmlspecialchars_decode` & `BladeContext::contains_key` (`src/safe_html.rs`, `src/lib.rs`, `src/renderer.rs`)**:
+  - Menambahkan fungsi dan pipe filter `htmlspecialchars_decode` yang didekode lalu disanitasi via `SafeHtml::clean` saat digunakan di `{!! ... !!}`.
+  - Menambahkan `BladeContext::contains_key` untuk mendukung *insert-if-absent* di `pakem` (`BoundViewBuilder` / `render_with_session`).
+
+---
+
 ## [1.3.0] - 2026-12-19
 
 ### 🛡️ Phase 10b — `SafeHtml`, `IntoSafeHtml` & Batas Anti-XSS `{!! expr !!}`

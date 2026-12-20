@@ -83,3 +83,19 @@ impl IntoSafeHtml for &SafeHtml {
         self.clone()
     }
 }
+
+/// Dekode entitas HTML standar (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#039;`, `&#39;`, `&apos;`)
+/// seperti `htmlspecialchars_decode` pada PHP/Laravel.
+pub fn htmlspecialchars_decode(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    input
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#039;", "'")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}

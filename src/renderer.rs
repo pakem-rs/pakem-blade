@@ -718,8 +718,14 @@ fn render_echo(
     }
 
     let val = engine.eval_expr_with_filters_lookup(trimmed, scope.base, scope);
-    let _ = do_escape;
-    push_html_escaped(out, &val);
+    if !do_escape
+        && (trimmed.contains("htmlspecialchars_decode") || trimmed.starts_with("SafeHtml::clean"))
+    {
+        let sanitized = crate::SafeHtml::clean(&val);
+        out.push_str(sanitized.as_str());
+    } else {
+        push_html_escaped(out, &val);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
