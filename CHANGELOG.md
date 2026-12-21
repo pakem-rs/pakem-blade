@@ -6,6 +6,16 @@ Format pencatatan mengacu pada [Keep a Changelog](https://keepachangelog.com/en/
 
 ---
 
+## [1.5.0] - 2026-12-22
+
+### ✨ Penyelarasan Five Cores v2 — `meta` Registry (Step 3A) & `DiscoveredComponent` (Step 4)
+- **Modul `meta` & Feature `manifest` (`src/meta.rs`, `Cargo.toml`)**:
+  - Menambahkan feature opt-in `manifest = ["dep:inventory"]` (default off) dan modul `pakem_blade::meta` berisi `InputMeta`, `SlotKind`, `SlotMeta`, `ManifestEntry`, `inventory::collect!(ManifestEntry)`, serta macro `register_component_slot!` agar `pakem-blade`, `pakem-derive`, dan `pakem` berbagi satu registry asiklik.
+- **Ekstraksi Komponen Statis (`src/analyzer.rs`)**:
+  - Menambahkan `DiscoveredComponent` dan `AnalysisResult::components` untuk mengekstrak komponen di bawah `components/` beserta prop wajib (`@props`) dan slot-nya (`$slot`, `$slot_<name>`, `$slots.<name>`) secara deterministik.
+
+---
+
 ## [1.4.0] - 2026-12-21
 
 ### ✨ Five Cores — `Diagnostic`, 3-Color DFS `Analyzer`, & Zero-Copy Arena AST Component Slots

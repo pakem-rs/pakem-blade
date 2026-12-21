@@ -36,7 +36,7 @@ Tambahkan ke `Cargo.toml`:
 
 ```toml
 [dependencies]
-pakem-blade = "1.4.0"
+pakem-blade = "1.5.0"
 serde_json = "1.0"
 ```
 

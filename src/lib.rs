@@ -4,13 +4,15 @@ pub mod ast;
 pub mod cache;
 pub mod diagnostic;
 pub mod lexer;
+#[cfg(feature = "manifest")]
+pub mod meta;
 pub mod parser;
 pub mod renderer;
 pub mod safe_html;
 
 pub use analyzer::{
-    AnalysisResult, AnalyzerConfig, ComponentContract, SafeIncludeRoot, VisitColor, analyze_dir,
-    analyze_dir_with_config,
+    AnalysisResult, AnalyzerConfig, ComponentContract, DiscoveredComponent, SafeIncludeRoot,
+    VisitColor, analyze_dir, analyze_dir_with_config,
 };
 pub use arena::{
     ArenaLimits, ArenaNode, ArenaTemplate, AttrKind, AttrSpan, NodeId, NodeKind, parse_arena,
@@ -20,6 +22,8 @@ pub use diagnostic::{
     ByteSpan, Diagnostic, DiagnosticBag, DiagnosticError, FileId, InputType, Severity, SourceSpan,
     SourceTable, line_col_utf8,
 };
+#[cfg(feature = "manifest")]
+pub use meta::{InputMeta, ManifestEntry, SlotKind, SlotMeta};
 pub use safe_html::{IntoSafeHtml, SafeHtml};
 
 use std::borrow::Cow;

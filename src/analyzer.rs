@@ -245,12 +245,22 @@ pub trait ComponentContract {
     );
 }
 
+/// Metadata komponen Blade yang ditemukan di bawah `components/` selama analisis statis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredComponent {
+    pub name: String,
+    pub file_key: String,
+    pub props: Vec<(String, bool)>,
+    pub slots: Vec<String>,
+}
+
 /// Hasil analisis statis direktori template.
 #[derive(Debug)]
 pub struct AnalysisResult {
     pub table: SourceTable,
     pub diagnostics: DiagnosticBag,
     pub files_analyzed: usize,
+    pub components: Vec<DiscoveredComponent>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,6 +313,7 @@ pub fn analyze_dir_with_config(
                 table,
                 diagnostics,
                 files_analyzed: 0,
+                components: Vec::new(),
             };
         }
     };
@@ -374,10 +385,32 @@ pub fn analyze_dir_with_config(
         );
     }
 
+    let mut components = Vec::new();
+    for (fid, meta) in &component_meta {
+        if let Some(key) = table.get(*fid) {
+            if let Some(rest) = key.strip_prefix("components/") {
+                let comp_name = TEMPLATE_EXTENSIONS
+                    .iter()
+                    .fold(rest, |acc, ext| acc.strip_suffix(ext).unwrap_or(acc))
+                    .replace('/', ".");
+                let mut slots: Vec<String> = meta.slots.iter().cloned().collect();
+                slots.sort();
+                components.push(DiscoveredComponent {
+                    name: comp_name,
+                    file_key: key.to_string(),
+                    props: meta.props.clone(),
+                    slots,
+                });
+            }
+        }
+    }
+    components.sort_by(|a, b| a.name.cmp(&b.name));
+
     AnalysisResult {
         table,
         diagnostics,
         files_analyzed,
+        components,
     }
 }
 
