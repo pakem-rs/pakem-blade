@@ -65,7 +65,7 @@ fn main() {
 
 ## 🔌 Integrasi Framework (Adapters)
 
-Panduan integrasi `pakem-blade` ke berbagai web framework Rust (**Axum 0.8**, **Actix-web**, **Laravel Rust**, dan **Pakem Framework**) tersedia di [docs/adapters.md](docs/adapters.md).
+Panduan integrasi `pakem-blade` ke berbagai web framework Rust (**Axum 0.8**, **Actix-web**, dan **Pakem Framework**) tersedia di [docs/adapters.md](docs/adapters.md).
 
 ---
 

@@ -2,12 +2,13 @@
 name = "pakem-blade"
 version = "1.5.0"
 edition = "2024"
+rust-version = "1.85"
 description = "Pure, fast, and standalone Pakem Blade template engine for Rust"
 license = "MIT"
 repository = "https://github.com/pakem-rs/pakem-blade"
 homepage = "https://pakem.my.id"
 readme = "README.md"
-keywords = ["pakem", "blade", "template", "laravel", "rust"]
+keywords = ["pakem", "blade", "template", "fullstack", "rust"]
 categories = ["template-engine", "web-programming"]
 
 [features]

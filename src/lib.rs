@@ -63,21 +63,21 @@ impl BladeContext {
         }
     }
 
-    /// Push konten ke stack tertentu (Laravel: @push('name'))
+    /// Push konten ke stack tertentu (`@push('name')`).
     pub fn push_to_stack(&self, name: &str, content: String) {
         if let Ok(mut lock) = self.stacks.lock() {
             lock.entry(name.to_string()).or_default().push(content);
         }
     }
 
-    /// Prepend konten ke stack tertentu (Laravel: @prepend('name'))
+    /// Prepend konten ke stack tertentu (`@prepend('name')`).
     pub fn prepend_to_stack(&self, name: &str, content: String) {
         if let Ok(mut lock) = self.stacks.lock() {
             lock.entry(name.to_string()).or_default().insert(0, content);
         }
     }
 
-    /// Ambil akumulasi konten stack tertentu (Laravel: @stack('name'))
+    /// Ambil akumulasi konten stack tertentu (`@stack('name')`).
     pub fn get_stack(&self, name: &str) -> String {
         if let Ok(lock) = self.stacks.lock() {
             if let Some(list) = lock.get(name) {
@@ -238,7 +238,7 @@ impl BladeContext {
         None
     }
 
-    /// Cek apakah suatu nilai bertipe truthy menurut aturan Blade/Laravel.
+    /// Cek apakah suatu nilai bertipe truthy menurut aturan template Blade.
     pub fn is_truthy(val: Option<&Value>) -> bool {
         match val {
             None => false,
@@ -254,7 +254,7 @@ impl BladeContext {
         }
     }
 
-    /// Tokenizer untuk operator titik (konkatenasi string ala PHP/Laravel).
+    /// Tokenizer untuk operator titik (konkatenasi string `.` pada ekspresi Blade).
     /// Contoh: `'storage/images/meals/' . $meal.image` -> `["'storage/images/meals/'", "$meal.image"]`
     pub fn split_concat_tokens(expr: &str) -> Option<Vec<String>> {
         let mut tokens = Vec::new();
@@ -675,7 +675,7 @@ impl BladeContext {
             return "0".to_string();
         }
 
-        // Helper Laravel: old('field', 'default')
+        // Helper: old('field', 'default')
         if expr.starts_with("old(") && expr.ends_with(')') {
             let inner = expr[4..expr.len() - 1].trim();
             let parts: Vec<&str> = inner.splitn(2, ',').collect();
@@ -702,7 +702,7 @@ impl BladeContext {
             return default_val;
         }
 
-        // Helper Laravel: asset('path')
+        // Helper: asset('path')
         if expr.starts_with("asset(") && expr.ends_with(')') {
             let inner = expr[6..expr.len() - 1].trim();
             let raw_eval = self.eval_val_with(lookup, inner);
@@ -714,7 +714,7 @@ impl BladeContext {
             return format!("/{}", clean);
         }
 
-        // Helper Laravel: mix('path')
+        // Helper: mix('path')
         if expr.starts_with("mix(") && expr.ends_with(')') {
             let inner = expr[4..expr.len() - 1].trim();
             let raw_eval = self.eval_val_with(lookup, inner);
@@ -723,7 +723,7 @@ impl BladeContext {
             return format!("/{}", clean);
         }
 
-        // Helper Laravel: route('name', ...)
+        // Helper: route('name', ...)
         if expr.starts_with("route(") && expr.ends_with(')') {
             let inner = expr[6..expr.len() - 1].trim();
             let (first_arg, second_arg) = if let Some(comma_pos) = Self::find_argument_split(inner) {
@@ -758,7 +758,7 @@ impl BladeContext {
             }
         }
 
-        // Helper Laravel: url('path')
+        // Helper: url('path')
         if expr.starts_with("url(") && expr.ends_with(')') {
             let inner = expr[4..expr.len() - 1].trim();
             let raw_eval = self.eval_val_with(lookup, inner);
@@ -770,7 +770,7 @@ impl BladeContext {
             return format!("/{}", clean);
         }
 
-        // Helper Laravel: request()->is(...) / request()->routeIs(...)
+        // Helper: request()->is(...) / request()->routeIs(...)
         if (expr.starts_with("request()->is(") || expr.starts_with("request()->routeIs(") || expr.starts_with("request.is(") || expr.starts_with("request.routeIs(")) && expr.ends_with(')') {
             let open = expr.rfind('(').unwrap();
             let inner = expr[open + 1..expr.len() - 1].trim();
@@ -790,7 +790,7 @@ impl BladeContext {
             return if matches { "1".to_string() } else { String::new() };
         }
 
-        // Helper Laravel: session('key', 'default')
+        // Helper: session('key', 'default')
         if expr.starts_with("session(") && expr.ends_with(')') {
             let inner = expr[8..expr.len() - 1].trim();
             if inner.is_empty() {
@@ -818,7 +818,7 @@ impl BladeContext {
             return String::new();
         }
 
-        // Helper Laravel: auth()->check(), auth()->id(), auth()->user()->prop, Auth::user()->prop
+        // Helper: auth()->check(), auth()->id(), auth()->user()->prop, Auth::user()->prop
         if expr == "auth()->check()" {
             return if self.get("user").is_some() { "1".to_string() } else { String::new() };
         }
@@ -855,7 +855,7 @@ impl BladeContext {
             return String::new();
         }
 
-        // Helper Laravel: Str::limit($text, limit), str_limit($text, limit), Str::slug($text)
+        // Helper: Str::limit($text, limit), str_limit($text, limit), Str::slug($text)
         if (expr.starts_with("Str::limit(") || expr.starts_with("str_limit(")) && expr.ends_with(')') {
             let open = expr.find('(').unwrap();
             let inner = expr[open + 1..expr.len() - 1].trim();
@@ -1016,7 +1016,7 @@ impl BladeContext {
             return String::new();
         }
 
-        // Konkatenasi string gaya Laravel/PHP dengan operator titik (.)
+        // Konkatenasi string dengan operator titik (.)
         // Contoh: 'storage/images/meals/' . $meal.image
         if let Some(tokens) = Self::split_concat_tokens(expr) {
             let mut res = String::new();
@@ -1252,7 +1252,7 @@ impl BladePluginRunner for NoopPluginRunner {}
 
 pub type BladeFunction = Arc<dyn Fn(&[Value]) -> Result<String, String> + Send + Sync>;
 
-/// BladeEngine — Pure Native Laravel Blade Templating Engine for Rust.
+/// BladeEngine — Pure Native Blade Templating Engine for Rust.
 /// Sangat cepat, tanpa alokasi berat, mendukung layout inheritance, loop variables,
 /// conditional directives, serta filter pipeline.
 pub struct BladeEngine {
@@ -1704,7 +1704,7 @@ impl BladeEngine {
     }
 
 
-    /// Normalisasi sintaks kondisional Laravel menjadi format `@if` standar
+    /// Normalisasi sintaks kondisional Blade menjadi format `@if` standar
     #[cfg(feature = "production-shield")]
     pub fn production_shield_html() -> &'static str {
         r#"<style id="_pakem_shield_css">
