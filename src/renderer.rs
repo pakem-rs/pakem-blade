@@ -300,7 +300,7 @@ pub fn render_cached_with_options<R: TemplateResolver + ?Sized>(
         .with_template(template_name)
     })?;
 
-    let (compiled, _lookup) = cache.get_or_compile(template_name, &raw, 0, |dep| {
+    let resolve_dep = |dep: &str| -> Option<Cow<'_, str>> {
         if let Some(comp_name) = dep.strip_prefix("component:") {
             let clean = comp_name.replace('.', "/");
             let cands = [
@@ -310,13 +310,18 @@ pub fn render_cached_with_options<R: TemplateResolver + ?Sized>(
                 format!("components/{}.html", clean),
                 format!("{}.blade.rs", clean),
             ];
-            return cands
-                .iter()
-                .find_map(|c| resolver.resolve(c))
-                .map(|s| hash_source(&s));
+            return cands.iter().find_map(|c| resolver.resolve(c));
         }
-        resolver.resolve(dep).map(|s| hash_source(&s))
-    })?;
+        resolver.resolve(dep)
+    };
+
+    let (compiled, _lookup) = cache.get_or_compile_with_deps(
+        template_name,
+        &raw,
+        0,
+        |dep| resolve_dep(dep).map(|s| hash_source(&s)),
+        resolve_dep,
+    )?;
 
     let ast = compiled_to_ast(&compiled);
     let mut scope = RenderScope::new(context);

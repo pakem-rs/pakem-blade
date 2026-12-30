@@ -375,6 +375,25 @@ impl TemplateCache {
     where
         F: Fn(&str) -> Option<u64>,
     {
+        self.get_or_compile_with_deps(template_id, source, config_hash, resolve_dep_hash, |_| None)
+    }
+
+    /// Ambil dari cache jika valid, atau kompilasi ulang dengan pelacakan dependensi transitif
+    /// (mis. `child` -> `@extends('layouts.app')` -> `@include('partials.nav')`).
+    ///
+    /// Menggunakan `HashSet` *visited* agar aman dari circular `@include` / `@extends`.
+    pub fn get_or_compile_with_deps<'a, F, G>(
+        &self,
+        template_id: &str,
+        source: &str,
+        config_hash: u64,
+        resolve_dep_hash: F,
+        resolve_dep_source: G,
+    ) -> Result<(Arc<CompiledTemplate>, CacheLookup), BladeError>
+    where
+        F: Fn(&str) -> Option<u64>,
+        G: Fn(&str) -> Option<std::borrow::Cow<'a, str>>,
+    {
         let key = CacheKey {
             template_id: template_id.to_string(),
             config_hash,
@@ -408,11 +427,33 @@ impl TemplateCache {
 
         // Cache miss atau terinvalidasi -> kompilasi
         let compiled = Arc::new(compile_source(source)?);
-        let dep_hashes: Vec<(String, Option<u64>)> = compiled
+        let mut dep_hashes: Vec<(String, Option<u64>)> = Vec::new();
+        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+        visited.insert(template_id.to_string());
+        let mut queue: std::collections::VecDeque<String> = compiled
             .dependencies
             .iter()
-            .map(|d| (d.clone(), resolve_dep_hash(d)))
+            .cloned()
             .collect();
+
+        while let Some(dep) = queue.pop_front() {
+            if !visited.insert(dep.clone()) {
+                continue;
+            }
+            let dep_hash = resolve_dep_hash(&dep);
+            dep_hashes.push((dep.clone(), dep_hash));
+
+            // Telusuri dependensi transitif hanya jika resolver menyediakan source
+            if let Some(dep_src) = resolve_dep_source(&dep) {
+                if let Ok(dep_compiled) = compile_source(&dep_src) {
+                    for nested in dep_compiled.dependencies {
+                        if !visited.contains(&nested) {
+                            queue.push_back(nested);
+                        }
+                    }
+                }
+            }
+        }
 
         if let Ok(mut guard) = self.inner.write() {
             guard.misses += 1;

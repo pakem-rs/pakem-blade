@@ -1464,6 +1464,60 @@ impl BladeEngine {
         self.eval_expr_with_filters_lookup(expr, context, context)
     }
 
+    /// Memecah ekspresi filter berdasarkan `|` yang quote-aware dan tidak memotong operator `||`.
+    fn split_filter_pipes(expr: &str) -> Vec<&str> {
+        let mut parts = Vec::new();
+        let bytes = expr.as_bytes();
+        let mut start = 0;
+        let mut i = 0;
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        let mut paren_depth: usize = 0;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if (in_single || in_double) && b == b'\\' {
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if !in_double && b == b'\'' {
+                in_single = !in_single;
+                i += 1;
+                continue;
+            }
+            if !in_single && b == b'"' {
+                in_double = !in_double;
+                i += 1;
+                continue;
+            }
+            if !in_single && !in_double {
+                if b == b'(' {
+                    paren_depth += 1;
+                } else if b == b')' {
+                    paren_depth = paren_depth.saturating_sub(1);
+                } else if b == b'|' && paren_depth == 0 {
+                    // Lewati operator logika '||' agar tidak dianggap pemisah filter
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                        i += 2;
+                        continue;
+                    }
+                    parts.push(&expr[start..i]);
+                    start = i + 1;
+                }
+            }
+            i += 1;
+        }
+        parts.push(&expr[start..]);
+        parts
+    }
+
     pub(crate) fn eval_expr_with_filters_lookup<L: ValueLookup + ?Sized>(
         &self,
         expr: &str,
@@ -1478,15 +1532,19 @@ impl BladeEngine {
             return context.eval_val_with(lookup, expr);
         }
 
-        // Simpan operator '||' jika ada agar tidak terpotong pipa filter
-        let safe_expr = expr.replace("||", "__LOGICAL_OR__");
-        let parts: Vec<&str> = safe_expr.split('|').collect();
+        let parts = Self::split_filter_pipes(expr);
+        if parts.len() == 1 {
+            if let Some(res) = self.try_call_custom_function(expr, context, lookup) {
+                return res;
+            }
+            return context.eval_val_with(lookup, expr);
+        }
 
-        let base_raw = parts[0].replace("__LOGICAL_OR__", "||");
+        let base_raw = parts[0];
         let mut current_val = if let Some(res) = self.try_call_custom_function(base_raw.trim(), context, lookup) {
             res
         } else {
-            context.eval_val_with(lookup, &base_raw)
+            context.eval_val_with(lookup, base_raw)
         };
 
         for segment in &parts[1..] {
@@ -1498,21 +1556,38 @@ impl BladeEngine {
             // Parsing filter name dan parameter opsional:
             // Format 1 (colon style): filter_name: arg1, arg2
             // Format 2 (paren style): filter_name(arg1, arg2)
-            let (filter_name, args) = if let Some(colon_idx) = seg.find(':') {
+            let (filter_name, owned_args): (&str, Vec<String>) = if let Some(colon_idx) = seg.find(':') {
                 let name = seg[..colon_idx].trim();
                 let raw_args = &seg[colon_idx + 1..];
-                let args_vec: Vec<&str> = raw_args.split(',').map(|a| a.trim()).collect();
+                let args_vec = BladeContext::split_arguments(raw_args)
+                    .into_iter()
+                    .map(|a| a.trim().to_string())
+                    .collect();
                 (name, args_vec)
             } else if let Some(paren_idx) = seg.find('(') {
                 let name = seg[..paren_idx].trim();
                 let end_paren = seg.rfind(')').unwrap_or(seg.len());
                 let raw_args = &seg[paren_idx + 1..end_paren];
-                let args_vec: Vec<&str> = raw_args.split(',').map(|a| a.trim()).collect();
+                let args_vec = BladeContext::split_arguments(raw_args)
+                    .into_iter()
+                    .map(|a| a.trim().to_string())
+                    .collect();
                 (name, args_vec)
             } else {
                 (seg, Vec::new())
             };
 
+            if filter_name == "default" {
+                // `false` ("false") dan `0` ("0") dipertahankan; hanya missing/null/"" yang memakai fallback
+                if current_val.is_empty() {
+                    if let Some(fallback_expr) = owned_args.first() {
+                        current_val = context.eval_val_with(lookup, fallback_expr.trim());
+                    }
+                }
+                continue;
+            }
+
+            let args: Vec<&str> = owned_args.iter().map(|s| s.as_str()).collect();
             current_val = self.apply_filter(filter_name, &args, &current_val);
         }
 
