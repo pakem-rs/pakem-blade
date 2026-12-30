@@ -6,6 +6,19 @@ Format pencatatan mengacu pada [Keep a Changelog](https://keepachangelog.com/en/
 
 ---
 
+## [1.6.0] - 2026-12-30
+
+### ✨ Transitive Dev Cache Invalidation & Filter `| default` (GitHub Issue `framework#29`)
+- **Pelacakan Dependensi Transitif (`src/cache.rs`, `src/renderer.rs`)**:
+  - Menambahkan `TemplateCache::get_or_compile_with_deps` dengan BFS + *visited set* agar aman dari circular `@extends`/`@include`. Method lama `get_or_compile` tetap *backward-compatible*.
+  - `render_cached_with_options` kini otomatis melacak perubahan pada layout, partial, dan komponen turunan di `CacheMode::Development`.
+- **Filter `| default` Quote-Aware (`src/lib.rs`)**:
+  - Mengganti `split('|')` naif dengan `split_filter_pipes` yang *quote-aware* (mengabaikan `|` di dalam `"..."`/`'...'` serta operator logika `||`) dan memakai `BladeContext::split_arguments` untuk argumen filter.
+  - Menambahkan filter `default` yang mengganti variabel hilang, `null`, atau `""`, mempertahankan `false` dan `0`, mendukung chaining, serta tetap melewati HTML escaping.
+- **Pengujian (`tests/issue29_tracks_a_e_test.rs`)**: Menambahkan uji regresi untuk invalidasi transitif dan filter `default`.
+
+---
+
 ## [1.5.0] - 2026-12-22
 
 ### ✨ Penyelarasan Five Cores v2 — `meta` Registry (Step 3A) & `DiscoveredComponent` (Step 4)
